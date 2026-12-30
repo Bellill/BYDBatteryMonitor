@@ -4,7 +4,7 @@ import CoreMotion
 import UIKit
 import Combine
 
-// MARK: - 0. 和风天气可选配置（开源版源码保持为空，个人密钥请在 App 设置页填入本地存储）
+// MARK: - 0. 和风天气可选配置（开源版源码保持为空，个人密钥在 App「管家工具」页填入本地保存）
 nonisolated enum QWeatherConfig {
     static let apiHost = ""
     static let apiKey = ""
@@ -28,7 +28,7 @@ nonisolated enum QWeatherConfig {
     }
 }
 
-// MARK: - 1. 轨迹点（含机电采样与火星坐标纠偏）、轻量行程索引与全量备份归档
+// MARK: - 1. 轨迹点、行程摘要与全量防丢备份模型（向后兼容 V1.2~V1.4 历史文件）
 nonisolated struct TrackPoint: Codable, Equatable, Sendable {
     let lat: Double
     let lon: Double
@@ -106,9 +106,15 @@ nonisolated struct FullAppBackupArchive: Codable, Sendable {
     let careState: LiFePO4CareState
     let rideSummaries: [RideSummary]
     let tracksByRideID: [String: [TrackPoint]]
+
+    // V1.5 扩展备份字段（设为 Optional 以保证旧版 V1.3/V1.4 备份包仍可直接导入）
+    var anomalyHistory: [AnomalyEvent]? = nil
+    var chargingLedger: [ChargingRecord]? = nil
+    var healthSamples: [BatteryHealthSample]? = nil
+    var latestSnapshot: BatterySnapshot? = nil
 }
 
-// MARK: - 2. 双源天气响应模型（主源：和风天气 Weather v1；降级兜底源：Open-Meteo v1）
+// MARK: - 2. 双源天气响应模型
 nonisolated struct QWeatherV1CurrentResponse: Decodable, Sendable {
     nonisolated struct Condition: Decodable, Sendable {
         let text: String?
@@ -134,7 +140,7 @@ nonisolated struct OpenMeteoFallbackResponse: Decodable, Sendable {
     let current: CurrentWeather?
 }
 
-// MARK: - 3. 骑行码表、智能启停、分片轨迹存储与高可用气象管理器
+// MARK: - 3. 骑行码表、统一目录迁移、EWMA 能耗学习联动与气象管理器
 @MainActor
 final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = RidingManager()
@@ -164,7 +170,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     @Published var tripMinLoadVoltage: Double? = nil
     @Published var tripMaxLoadDeltaMV: Int? = nil
 
-    // 室外温度、天气及当前生效的数据源状态
     @Published var outdoorTempC: Double?
     @Published var apparentTempC: Double?
     @Published var weatherText: String = "--"
@@ -215,9 +220,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
     override init() {
         super.init()
+        migrateLegacyDocumentsToUnifiedAppDataIfNeeded()
         ensureTracksDirectory()
         loadAndMigratePersistedData()
-        recalculateLearnedConsumption()
+        rebuildEWMAFromRideHistory()
         if let cachedSummary = SharedRideStore.load() {
             outdoorTempC = cachedSummary.outdoorTempC
             if let wt = cachedSummary.weatherText { weatherText = wt }
@@ -277,7 +283,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         }
     }
 
-    // MARK: - 骑行控制
+    // MARK: - 骑行控制（含中途充电污染排除与 EWMA 自动学习）
     func startRide() {
         guard !isRecording else { return }
         requestLocationAndRefreshWeather()
@@ -359,8 +365,14 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
         let endSOC = snap?.socExact
+
+        // 若骑行起止期间检测到充电事件，不计算单次净耗电，避免污染 EWMA 能耗模型
+        let hadMidTripCharge = BatteryIntelligenceCenter.shared.lastChargeDetectedAt > startTime
         var consumedAh: Double? = nil
-        if let startAh = rideStartRemainingAh, let endAh = snap?.remainingAh, startAh >= endAh {
+        if !hadMidTripCharge,
+           let startAh = rideStartRemainingAh,
+           let endAh = snap?.remainingAh,
+           startAh >= endAh {
             let diff = startAh - endAh
             if diff >= 0.01 { consumedAh = diff }
         }
@@ -404,7 +416,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             }
             lifetimeStats.rideCount += 1
             saveLifetimeStats()
-            recalculateLearnedConsumption()
+            rebuildEWMAFromRideHistory()
         }
 
         stopRideInternal()
@@ -448,29 +460,48 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             try? FileManager.default.removeItem(at: trackURL)
         }
         saveRideIndex()
-        recalculateLearnedConsumption()
+        rebuildEWMAFromRideHistory()
     }
 
-    func recalculateLearnedConsumption() {
+    /// 按时间正序回放全部有效带电行程，使用指数加权移动平均 (EWMA, alpha=0.32) 更新真实能耗基准
+    func rebuildEWMAFromRideHistory() {
+        let nominalV = (BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load())?.nominalPlatformVoltage ?? 48.0
+        let chronological = rideSummaries.sorted { $0.startTime < $1.startTime }
+
+        let alpha = 0.32
+        var ewmaAh: Double? = nil
         var totalKm: Double = 0.0
         var totalAh: Double = 0.0
+        var validCount: Int = 0
 
-        for item in rideSummaries {
-            guard item.distanceKm >= 1.0, let ah = item.consumedAh, ah >= 0.12 else { continue }
+        for item in chronological {
+            guard item.distanceKm >= 1.0, let ah = item.consumedAh, ah >= 0.10 else { continue }
             let rate = ah / item.distanceKm
-            if (0.12...0.85).contains(rate) {
-                totalKm += item.distanceKm
-                totalAh += ah
+            guard (0.12...0.85).contains(rate) else { continue }
+
+            if let prev = ewmaAh {
+                ewmaAh = prev * (1.0 - alpha) + rate * alpha
+            } else {
+                ewmaAh = rate
             }
+            totalKm += item.distanceKm
+            totalAh += ah
+            validCount += 1
         }
 
         var care = LiFePO4CareStore.load()
-        if totalKm >= 1.0 && totalAh > 0 {
+        if let finalEWMA = ewmaAh, totalKm >= 1.0 {
+            care.ewmaAhPerKm = finalEWMA
+            care.ewmaWhPerKm = finalEWMA * nominalV
             care.learnedAhPerKm = totalAh / totalKm
             care.learnedSampleKm = totalKm
+            care.learnedTripCount = validCount
         } else {
+            care.ewmaAhPerKm = nil
+            care.ewmaWhPerKm = nil
             care.learnedAhPerKm = nil
             care.learnedSampleKm = 0.0
+            care.learnedTripCount = 0
         }
         LiFePO4CareStore.save(care)
         ChargingAndCareManager.shared.reloadCareState()
@@ -692,7 +723,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         syncWidgetSummary(forceReload: false)
     }
 
-    // MARK: - 室外温度双源高可用拉取（优先和风天气 v1，不可用或未配置时自动降级 Open-Meteo）
+    // MARK: - 室外温度双源高可用拉取
     func fetchOutdoorWeatherIfNeeded(for coord: CLLocationCoordinate2D, force: Bool) async {
         let now = Date()
         if !force {
@@ -722,7 +753,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             && !cleanHost.contains("在此粘贴")
             && !cleanKey.contains("在此粘贴")
 
-        // 1) 若配置了和风天气凭据，优先健康检查并请求和风 1km 实况
         if hasCustomQWeather {
             let qResult = await tryFetchQWeather(coord: coord, host: cleanHost, key: cleanKey)
             if qResult.succeeded {
@@ -731,9 +761,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                 syncWidgetSummary(forceReload: true)
                 return
             }
-            // 和风天气请求异常（配额限制 / 401 / 403 / 超时），无缝降级至 Open-Meteo
             let reason = qResult.failureReason ?? "接口响应异常"
-            print("[Weather] 和风天气不可用(\(reason))，自动降级至 Open-Meteo 免密钥源")
             let fallbackOK = await tryFetchOpenMeteo(coord: coord)
             if fallbackOK {
                 activeWeatherSource = "Open-Meteo (自动降级)"
@@ -742,7 +770,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                 return
             }
         } else {
-            // 2) 未配置和风 Key（开源默认开箱状态），直接使用免密钥 Open-Meteo
             let openMeteoOK = await tryFetchOpenMeteo(coord: coord)
             if openMeteoOK {
                 activeWeatherSource = "Open-Meteo (免密钥默认源)"
@@ -752,7 +779,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             }
         }
 
-        // 3) 双源均不可达（如地下车库无手机网络）：重置节流时间戳以便出车库后自动重试
         lastWeatherFetchDate = .distantPast
         activeWeatherSource = "网络离线 / 暂不可达"
         if outdoorTempC == nil {
@@ -859,24 +885,64 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         }
     }
 
-    // MARK: - 分片轨迹存储及历史迁移
-    private func docsDirectory() -> URL? {
+    // MARK: - 统一 AppData 存储目录与 V1.2~V1.4 旧沙盒目录自动搬迁
+    private func legacyDocsDirectory() -> URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
     }
 
-    private func docsURL(_ name: String) -> URL? {
-        docsDirectory()?.appendingPathComponent(name)
+    private func storageRootDirectory() -> URL? {
+        SharedSnapshotStore.appDataDirectory() ?? legacyDocsDirectory()
+    }
+
+    private func storageURL(_ name: String) -> URL? {
+        storageRootDirectory()?.appendingPathComponent(name)
+    }
+
+    /// 首次升级 V1.5 时，将原本存在私有 Documents 下的行程索引、累计底表和轨迹文件夹无损搬迁至统一 AppData 目录
+    private func migrateLegacyDocumentsToUnifiedAppDataIfNeeded() {
+        let fm = FileManager.default
+        guard let legacyDir = legacyDocsDirectory(),
+              let targetDir = SharedSnapshotStore.appDataDirectory(),
+              legacyDir.standardizedFileURL != targetDir.standardizedFileURL else {
+            return
+        }
+
+        for singleFile in [statsFileName, indexFileName, legacyRecordsFileName] {
+            let src = legacyDir.appendingPathComponent(singleFile)
+            let dst = targetDir.appendingPathComponent(singleFile)
+            if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+
+        let legacyTracksDir = legacyDir.appendingPathComponent(tracksFolderName, isDirectory: true)
+        let targetTracksDir = targetDir.appendingPathComponent(tracksFolderName, isDirectory: true)
+        if fm.fileExists(atPath: legacyTracksDir.path) {
+            if !fm.fileExists(atPath: targetTracksDir.path) {
+                try? fm.createDirectory(at: targetTracksDir, withIntermediateDirectories: true)
+            }
+            if let files = try? fm.contentsOfDirectory(at: legacyTracksDir, includingPropertiesForKeys: nil) {
+                for f in files {
+                    let dst = targetTracksDir.appendingPathComponent(f.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: f, to: dst)
+                    }
+                }
+            }
+        }
     }
 
     private func ensureTracksDirectory() {
-        guard let dir = docsDirectory()?.appendingPathComponent(tracksFolderName) else { return }
+        guard let dir = storageRootDirectory()?.appendingPathComponent(tracksFolderName, isDirectory: true) else { return }
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
 
     private func trackFileURL(for id: UUID) -> URL? {
-        docsDirectory()?.appendingPathComponent(tracksFolderName).appendingPathComponent("\(id.uuidString).json")
+        storageRootDirectory()?
+            .appendingPathComponent(tracksFolderName, isDirectory: true)
+            .appendingPathComponent("\(id.uuidString).json")
     }
 
     func saveTrackPoints(_ points: [TrackPoint], for id: UUID) {
@@ -887,22 +953,28 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     }
 
     func loadTrackPoints(for id: UUID) -> [TrackPoint] {
-        guard let url = trackFileURL(for: id),
-              let data = try? Data(contentsOf: url),
-              let pts = try? JSONDecoder().decode([TrackPoint].self, from: data) else {
-            return []
+        if let url = trackFileURL(for: id),
+           let data = try? Data(contentsOf: url),
+           let pts = try? JSONDecoder().decode([TrackPoint].self, from: data) {
+            return pts
         }
-        return pts
+        // 兜底检查旧目录
+        if let fallbackURL = legacyDocsDirectory()?.appendingPathComponent(tracksFolderName).appendingPathComponent("\(id.uuidString).json"),
+           let data = try? Data(contentsOf: fallbackURL),
+           let pts = try? JSONDecoder().decode([TrackPoint].self, from: data) {
+            return pts
+        }
+        return []
     }
 
     private func loadAndMigratePersistedData() {
-        if let url = docsURL(statsFileName),
+        if let url = storageURL(statsFileName),
            let data = try? Data(contentsOf: url),
            let stats = try? JSONDecoder().decode(LifetimeRideStats.self, from: data) {
             lifetimeStats = stats
         }
 
-        if let idxURL = docsURL(indexFileName),
+        if let idxURL = storageURL(indexFileName),
            FileManager.default.fileExists(atPath: idxURL.path),
            let data = try? Data(contentsOf: idxURL),
            let list = try? JSONDecoder().decode([RideSummary].self, from: data) {
@@ -910,7 +982,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             return
         }
 
-        if let legacyURL = docsURL(legacyRecordsFileName),
+        if let legacyURL = storageURL(legacyRecordsFileName),
            let data = try? Data(contentsOf: legacyURL),
            let legacyList = try? JSONDecoder().decode([RideRecord].self, from: data) {
             var migrated: [RideSummary] = []
@@ -936,20 +1008,20 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             }
             rideSummaries = migrated
             saveRideIndex()
-            if let backupURL = docsURL("ride_history_v12_migrated.bak") {
+            if let backupURL = storageURL("ride_history_v12_migrated.bak") {
                 try? FileManager.default.moveItem(at: legacyURL, to: backupURL)
             }
         }
     }
 
     private func saveLifetimeStats() {
-        guard let url = docsURL(statsFileName),
+        guard let url = storageURL(statsFileName),
               let data = try? JSONEncoder().encode(lifetimeStats) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
     private func saveRideIndex() {
-        guard let url = docsURL(indexFileName),
+        guard let url = storageURL(indexFileName),
               let data = try? JSONEncoder().encode(rideSummaries) else { return }
         try? data.write(to: url, options: .atomic)
     }
@@ -970,7 +1042,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         SharedRideStore.save(summary, forceReloadWidget: forceReload)
     }
 
-    // MARK: - GPX 导出与 JSON 全量备份
+    // MARK: - GPX 导出与 V1.5 全量备份（含充电账本、异常档案与健康采样）
     func exportGPXFile(for summary: RideSummary) -> URL? {
         let pts = loadTrackPoints(for: summary.id)
         guard !pts.isEmpty else { return nil }
@@ -1015,14 +1087,19 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             allTracks[item.id.uuidString] = loadTrackPoints(for: item.id)
         }
 
+        let intel = BatteryIntelligenceCenter.shared
         let archive = FullAppBackupArchive(
-            schemaVersion: 14,
+            schemaVersion: 15,
             exportedAt: Date(),
             preferences: VehiclePreferencesStore.load(),
             lifetimeStats: lifetimeStats,
             careState: LiFePO4CareStore.load(),
             rideSummaries: rideSummaries,
-            tracksByRideID: allTracks
+            tracksByRideID: allTracks,
+            anomalyHistory: intel.anomalyHistory,
+            chargingLedger: intel.chargingLedger,
+            healthSamples: intel.healthSamples,
+            latestSnapshot: BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
         )
 
         let encoder = JSONEncoder()
@@ -1031,7 +1108,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd_HHmm"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("BYDBatteryBackup_\(df.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("BYDBatteryBackup_v15_\(df.string(from: Date())).json")
         do {
             try data.write(to: url, options: .atomic)
             return url
@@ -1051,6 +1128,17 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         VehiclePreferencesStore.save(archive.preferences)
         LiFePO4CareStore.save(archive.careState)
+
+        if SharedSnapshotStore.load() == nil, let snap = archive.latestSnapshot {
+            SharedSnapshotStore.save(snap, forceReloadWidget: false)
+            BYDBatteryBLEManager.shared.latestSnapshot = snap
+        }
+
+        BatteryIntelligenceCenter.shared.mergeImportedArchives(
+            anomalies: archive.anomalyHistory,
+            ledger: archive.chargingLedger,
+            health: archive.healthSamples
+        )
 
         let existingIDs = Set(rideSummaries.map(\.id))
         var addedCount = 0
@@ -1077,7 +1165,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             lifetimeStats.lastAvgSpeedKmh = latestAvg
         }
         saveLifetimeStats()
-        recalculateLearnedConsumption()
+        rebuildEWMAFromRideHistory()
         syncWidgetSummary(forceReload: true)
         return addedCount
     }

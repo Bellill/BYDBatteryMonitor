@@ -4,7 +4,7 @@ import AppIntents
 import ActivityKit
 
 struct RefreshBatteryIntent: AppIntent {
-    static let title: LocalizedStringResource = "刷新电池组件"
+    static let title: LocalizedStringResource = "同步最新电池快照"
 
     func perform() async throws -> some IntentResult {
         WidgetCenter.shared.reloadAllTimelines()
@@ -15,21 +15,31 @@ struct RefreshBatteryIntent: AppIntent {
 nonisolated struct BatteryTimelineEntry: TimelineEntry {
     let date: Date
     let snapshot: BatterySnapshot?
+    let prediction: RangePredictionResult?
     let rideSummary: RideWidgetSummary?
     let prefs: VehiclePreferences
-    let isStale: Bool
+    let freshness: SnapshotFreshness
+
+    var isStale: Bool {
+        freshness.isStaleForDisplay
+    }
 }
 
 nonisolated struct BatteryTimelineProvider: TimelineProvider {
     private let staleThreshold: TimeInterval = 15 * 60
+    private let expiredThreshold: TimeInterval = 24 * 3600
 
     func placeholder(in context: Context) -> BatteryTimelineEntry {
-        BatteryTimelineEntry(
+        let sample = BatterySnapshot.sampleFromRealCapture
+        let prefs = VehiclePreferences.default
+        let pred = RangePredictionEngine.predict(snapshot: sample, prefs: prefs, care: LiFePO4CareState())
+        return BatteryTimelineEntry(
             date: Date(),
-            snapshot: .sampleFromRealCapture,
+            snapshot: sample,
+            prediction: pred,
             rideSummary: .sample,
-            prefs: .default,
-            isStale: false
+            prefs: prefs,
+            freshness: .recent
         )
     }
 
@@ -37,28 +47,105 @@ nonisolated struct BatteryTimelineProvider: TimelineProvider {
         let snap = SharedSnapshotStore.load() ?? .sampleFromRealCapture
         let ride = SharedRideStore.load() ?? .sample
         let prefs = VehiclePreferencesStore.load()
-        completion(BatteryTimelineEntry(date: Date(), snapshot: snap, rideSummary: ride, prefs: prefs, isStale: false))
+        let care = LiFePO4CareStore.load()
+        let pred = RangePredictionEngine.predict(
+            snapshot: snap,
+            prefs: prefs,
+            care: care,
+            referenceAvgSpeedKmh: ride.lastAvgSpeedKmh > 5 ? ride.lastAvgSpeedKmh : 22.0
+        )
+        let freshness = snap.freshness(isConnected: false, now: Date())
+        completion(BatteryTimelineEntry(
+            date: Date(),
+            snapshot: snap,
+            prediction: pred,
+            rideSummary: ride,
+            prefs: prefs,
+            freshness: freshness
+        ))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<BatteryTimelineEntry>) -> Void) {
         let now = Date()
         let ride = SharedRideStore.load()
         let prefs = VehiclePreferencesStore.load()
+        let care = LiFePO4CareStore.load()
+
         guard let snap = SharedSnapshotStore.load() else {
-            let empty = BatteryTimelineEntry(date: now, snapshot: nil, rideSummary: ride, prefs: prefs, isStale: true)
+            let empty = BatteryTimelineEntry(
+                date: now,
+                snapshot: nil,
+                prediction: nil,
+                rideSummary: ride,
+                prefs: prefs,
+                freshness: .expiredCache
+            )
             completion(Timeline(entries: [empty], policy: .never))
             return
         }
 
+        let pred = RangePredictionEngine.predict(
+            snapshot: snap,
+            prefs: prefs,
+            care: care,
+            referenceAvgSpeedKmh: (ride?.lastAvgSpeedKmh ?? 0) > 5 ? (ride?.lastAvgSpeedKmh ?? 22.0) : 22.0
+        )
+
         let age = now.timeIntervalSince(snap.timestamp)
+        var entries: [BatteryTimelineEntry] = []
+
         if age < staleThreshold {
-            let freshEntry = BatteryTimelineEntry(date: now, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: false)
-            let expireDate = snap.timestamp.addingTimeInterval(staleThreshold)
-            let staleEntry = BatteryTimelineEntry(date: expireDate, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: true)
-            completion(Timeline(entries: [freshEntry, staleEntry], policy: .after(expireDate.addingTimeInterval(1800))))
+            let currentFreshness: SnapshotFreshness = age < 300 ? .recent : .warmCache
+            entries.append(BatteryTimelineEntry(
+                date: now,
+                snapshot: snap,
+                prediction: pred,
+                rideSummary: ride,
+                prefs: prefs,
+                freshness: currentFreshness
+            ))
+            let offlineDate = snap.timestamp.addingTimeInterval(staleThreshold)
+            entries.append(BatteryTimelineEntry(
+                date: offlineDate,
+                snapshot: snap,
+                prediction: pred,
+                rideSummary: ride,
+                prefs: prefs,
+                freshness: .offlineCache
+            ))
+            let nextReload = offlineDate.addingTimeInterval(1800)
+            completion(Timeline(entries: entries, policy: .after(nextReload)))
+        } else if age < expiredThreshold {
+            entries.append(BatteryTimelineEntry(
+                date: now,
+                snapshot: snap,
+                prediction: pred,
+                rideSummary: ride,
+                prefs: prefs,
+                freshness: .offlineCache
+            ))
+            let expiredDate = snap.timestamp.addingTimeInterval(expiredThreshold)
+            if expiredDate.timeIntervalSince(now) <= 3600 * 6 {
+                entries.append(BatteryTimelineEntry(
+                    date: expiredDate,
+                    snapshot: snap,
+                    prediction: pred,
+                    rideSummary: ride,
+                    prefs: prefs,
+                    freshness: .expiredCache
+                ))
+            }
+            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(1800))))
         } else {
-            let staleEntry = BatteryTimelineEntry(date: now, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: true)
-            completion(Timeline(entries: [staleEntry], policy: .after(now.addingTimeInterval(1800))))
+            let expiredEntry = BatteryTimelineEntry(
+                date: now,
+                snapshot: snap,
+                prediction: pred,
+                rideSummary: ride,
+                prefs: prefs,
+                freshness: .expiredCache
+            )
+            completion(Timeline(entries: [expiredEntry], policy: .after(now.addingTimeInterval(3600))))
         }
     }
 }
@@ -70,6 +157,7 @@ enum WidgetVisual {
 
     static func accent(for snap: BatterySnapshot?, prefs: VehiclePreferences, isStale: Bool) -> Color {
         guard let snap = snap else { return emerald }
+        if snap.hasHardwareFault || snap.isSubZeroChargingHazard { return .red }
         if snap.currentAmps > 0.25 && !isStale { return chargeBlue }
         if (snap.socExact ?? 0) <= prefs.lowBatteryWarningPercent { return .orange }
         return emerald
@@ -135,17 +223,18 @@ struct BYDBatteryWidgetEntryView: View {
 
     var body: some View {
         if let snap = entry.snapshot {
+            let pred = entry.prediction ?? RangePredictionEngine.predict(snapshot: snap, prefs: entry.prefs, care: LiFePO4CareState())
             switch family {
             case .systemSmall:
-                smallView(snap, ride: entry.rideSummary)
+                smallView(snap, pred: pred, ride: entry.rideSummary)
             case .systemMedium:
-                mediumView(snap, ride: entry.rideSummary)
+                mediumView(snap, pred: pred, ride: entry.rideSummary)
             case .accessoryCircular:
                 lockCircularView(snap)
             case .accessoryRectangular:
-                lockRectangularView(snap, ride: entry.rideSummary)
+                lockRectangularView(snap, pred: pred, ride: entry.rideSummary)
             default:
-                largeView(snap, ride: entry.rideSummary)
+                largeView(snap, pred: pred, ride: entry.rideSummary)
             }
         } else {
             emptyWidgetView
@@ -154,10 +243,10 @@ struct BYDBatteryWidgetEntryView: View {
 
     private var emptyWidgetView: some View {
         VStack(spacing: 6) {
-            Image(systemName: "bicycle.circle.fill")
+            Image(systemName: "bolt.batteryblock.fill")
                 .font(.largeTitle)
                 .foregroundStyle(WidgetVisual.emerald)
-            Text("打开 App 连接爱车")
+            Text("打开 App 连接电池")
                 .font(.system(.caption, design: .rounded, weight: .semibold))
                 .foregroundStyle(.secondary)
         }
@@ -174,36 +263,39 @@ struct BYDBatteryWidgetEntryView: View {
         .gaugeStyle(.accessoryCircular)
     }
 
-    private func lockRectangularView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+    private func lockRectangularView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let soc = min(max(snap.socExact ?? 0, 0), 100)
-        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bicycle")
+                Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bolt.batteryblock.fill")
                     .font(.caption2)
                 Text(snap.displayTitle(prefs: entry.prefs))
                     .font(.system(.headline, design: .rounded, weight: .bold))
                     .lineLimit(1)
                 Spacer()
-                if let temp = ride?.outdoorTempC {
+                if entry.freshness == .expiredCache {
+                    Text("过期")
+                        .font(.caption2.bold())
+                } else if let temp = ride?.outdoorTempC {
                     Text(String(format: "%.0f°C", temp))
                         .font(.caption2.weight(.semibold))
                 }
             }
-            Text("余电 \(Int(soc.rounded()))% · 可骑约 \(rangeKm) km")
+            Text("余电 \(Int(soc.rounded()))% · 约 \(pred.expectedKm)km (\(pred.conservativeKm)~\(pred.ecoKm))")
                 .font(.system(.caption, design: .rounded, weight: .medium))
+                .lineLimit(1)
             ProgressView(value: soc, total: 100)
         }
     }
 
-    private func smallView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+    private func smallView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
-        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
+        let dotColor: Color = entry.freshness == .expiredCache ? .red : (entry.isStale ? .orange : .green)
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(entry.isStale ? Color.orange : Color.green)
+                    .fill(dotColor)
                     .frame(width: 6, height: 6)
                 Text(snap.displayTitle(prefs: entry.prefs))
                     .font(.system(.caption, design: .rounded, weight: .bold))
@@ -220,22 +312,22 @@ struct BYDBatteryWidgetEntryView: View {
                 BatterySOCRing(
                     soc: snap.socExact ?? 0,
                     accent: accent,
-                    isCharging: snap.currentAmps > 0.25,
+                    isCharging: snap.currentAmps > 0.25 && !entry.isStale,
                     lineWidth: 7.5
                 )
-                .frame(width: 56, height: 56)
+                .frame(width: 55, height: 55)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {
-                        Text("\(rangeKm)")
+                        Text("\(pred.expectedKm)")
                             .font(.system(.title3, design: .rounded, weight: .heavy))
                             .monospacedDigit()
                         Text("km")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.secondary)
                     }
-                    Text("预估可骑")
-                        .font(.system(size: 10))
+                    Text("\(pred.conservativeKm)~\(pred.ecoKm)km")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                     Text(String(format: "%.1fV", snap.totalVoltage))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -246,9 +338,9 @@ struct BYDBatteryWidgetEntryView: View {
             Spacer(minLength: 0)
 
             HStack {
-                Text("\(snap.timestamp, style: .relative)前")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
+                Text(entry.freshness == .expiredCache ? "缓存超24h" : "\(snap.timestamp, style: .relative)前")
+                    .font(.system(size: 9, weight: entry.freshness == .expiredCache ? .bold : .regular))
+                    .foregroundStyle(entry.freshness == .expiredCache ? .orange : .secondary)
                     .lineLimit(1)
                 Spacer()
                 Button(intent: RefreshBatteryIntent()) {
@@ -261,26 +353,37 @@ struct BYDBatteryWidgetEntryView: View {
         }
     }
 
-    private func mediumView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+    private func mediumView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
-        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
+        let badgeColor: Color = entry.freshness == .expiredCache ? .orange : (entry.isStale ? .secondary : accent)
+
+        let fourthCellTitle = pred.commuteDistanceKm >= 1.0 ? "通勤往返评估" : "累计总里程"
+        let fourthCellValue: String = {
+            if pred.commuteDistanceKm >= 1.0 {
+                if let rem = pred.estimatedAfterCommuteSOC, pred.isCommuteSufficient {
+                    return String(format: "返程余 %.0f%%", rem)
+                }
+                return "电量需补能"
+            }
+            return String(format: "%.0f km", ride?.totalOdometerKm ?? 0)
+        }()
 
         return HStack(spacing: 14) {
             VStack(spacing: 6) {
                 BatterySOCRing(
                     soc: snap.socExact ?? 0,
                     accent: accent,
-                    isCharging: snap.currentAmps > 0.25,
+                    isCharging: snap.currentAmps > 0.25 && !entry.isStale,
                     lineWidth: 8.5
                 )
                 .frame(width: 68, height: 68)
 
-                Text(snap.friendlyStateText)
+                Text(entry.isStale ? entry.freshness.badgeText : snap.friendlyStateText)
                     .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(entry.isStale ? .orange : accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2.5)
-                    .background(accent.opacity(0.14), in: Capsule())
+                    .background((entry.isStale ? Color.orange : accent).opacity(0.14), in: Capsule())
 
                 Text("\(snap.timestamp, style: .relative)前")
                     .font(.system(size: 9))
@@ -294,12 +397,12 @@ struct BYDBatteryWidgetEntryView: View {
                     Text(snap.displayTitle(prefs: entry.prefs))
                         .font(.system(.subheadline, design: .rounded, weight: .bold))
                         .lineLimit(1)
-                    Text(entry.isStale ? "缓存" : "在线")
+                    Text(entry.freshness.badgeText)
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(entry.isStale ? .secondary : accent)
+                        .foregroundStyle(badgeColor)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background((entry.isStale ? Color.gray : accent).opacity(0.14), in: Capsule())
+                        .background(badgeColor.opacity(0.14), in: Capsule())
                     Spacer()
                     if let outTemp = ride?.outdoorTempC {
                         HStack(spacing: 2) {
@@ -320,43 +423,43 @@ struct BYDBatteryWidgetEntryView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
-                        tintedPillCell(icon: "road.lanes", tint: accent, title: "预估续航", value: "约 \(rangeKm) km")
-                        tintedPillCell(icon: "bolt.fill", tint: .blue, title: "总压 / 功率", value: String(format: "%.1fV·%.0fW", snap.totalVoltage, snap.powerWatts))
+                        tintedPillCell(icon: "road.lanes", tint: accent, title: "续航 (\(pred.conservativeKm)~\(pred.ecoKm))", value: "约 \(pred.expectedKm) km")
+                        tintedPillCell(icon: "bolt.fill", tint: .blue, title: "总压 / 剩余能量", value: String(format: "%.1fV·%.0fWh", snap.totalVoltage, snap.remainingEnergyWh))
                     }
                     GridRow {
-                        tintedPillCell(icon: "thermometer.medium", tint: .orange, title: "电池 / 室外", value: String(format: "%.0f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--"))
-                        tintedPillCell(icon: "bicycle", tint: .indigo, title: "累计总里程", value: String(format: "%.0f km", ride?.totalOdometerKm ?? 0))
+                        tintedPillCell(icon: "thermometer.medium", tint: .orange, title: "电芯 / 室外", value: String(format: "%.0f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--"))
+                        tintedPillCell(icon: "checkmark.circle.fill", tint: pred.isCommuteSufficient ? WidgetVisual.emerald : .orange, title: fourthCellTitle, value: fourthCellValue)
                     }
                 }
             }
         }
     }
 
-    private func largeView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+    private func largeView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
 
         return VStack(alignment: .leading, spacing: 10) {
-            mediumView(snap, ride: ride)
+            mediumView(snap, pred: pred, ride: ride)
 
             Divider().opacity(0.5)
 
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
                     tintedPillCell(icon: "battery.100", tint: accent, title: "剩余容量", value: String(format: "%.2f / %.0fAh", snap.remainingAh, snap.ratedAh))
-                    tintedPillCell(icon: "waveform.path.ecg", tint: .teal, title: "电芯压差", value: snap.cellDeltaMV.map { "\($0) mV · 均衡" } ?? "--")
-                    tintedPillCell(icon: "checkmark.shield.fill", tint: .green, title: "电池健康", value: snap.hasHardwareFault ? "需检查" : "状态极佳")
+                    tintedPillCell(icon: "waveform.path.ecg", tint: .teal, title: "电芯压差", value: snap.cellDeltaMV.map { "\($0) mV" } ?? "--")
+                    tintedPillCell(icon: "checkmark.shield.fill", tint: snap.hasHardwareFault ? .red : .green, title: "保护板状态", value: snap.hasHardwareFault ? "故障告警" : "健康正常")
                 }
                 GridRow {
-                    tintedPillCell(icon: "trophy.fill", tint: .yellow, title: "历史最高速", value: String(format: "%.1f km/h", ride?.allTimeMaxSpeedKmh ?? 0))
-                    tintedPillCell(icon: "mountain.2.fill", tint: .cyan, title: "累计总爬升", value: String(format: "+%.0f m", ride?.allTimeClimbMeters ?? 0))
-                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "循环次数", value: "\(snap.cycleCount ?? 0) 次")
+                    tintedPillCell(icon: "gauge.with.dots.needle.50percent", tint: .indigo, title: "能耗基准", value: String(format: "%.1f Wh/km", pred.basisWhPerKm))
+                    tintedPillCell(icon: "sparkles", tint: .cyan, title: "续航可信度", value: "\(pred.confidenceLevel.rawValue)可信度")
+                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "BMS循环", value: "\(snap.cycleCount ?? 0) 次")
                 }
             }
 
             if let cells = snap.cellVoltages?.compactMap({ $0 }), !cells.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("\(snap.cellCount ?? cells.count)")
+                        Text("\(snap.effectiveCellCount) 串锂电芯均衡谱")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -428,8 +531,8 @@ struct BYDBatteryWidget: Widget {
                     WidgetCardBackground(entry: entry)
                 }
         }
-        .configurationDisplayName("比亚迪电池与爱车管家")
-        .description("桌面与锁屏查看电量、智能续航、室外温度及骑行里程。")
+        .configurationDisplayName("比亚迪智能电池管家")
+        .description("桌面与锁屏查看电量、EWMA 续航预测区间、通勤余电及数据新鲜度。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -440,7 +543,7 @@ struct BYDBatteryWidget: Widget {
     }
 }
 
-// MARK: - V1.3 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
+// MARK: - 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
 struct BYDChargingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ChargingActivityAttributes.self) { context in

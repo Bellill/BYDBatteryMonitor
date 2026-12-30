@@ -4,7 +4,7 @@ import Combine
 import ActivityKit
 import UserNotifications
 
-// MARK: - 0. 扫描发现的蓝牙外设条目模型（供可搜索设备列表展示与筛选）
+// MARK: - 0. 扫描发现的蓝牙外设条目模型
 struct DiscoveredBLEBattery: Identifiable, Equatable {
     let id: UUID
     let peripheral: CBPeripheral
@@ -18,7 +18,6 @@ struct DiscoveredBLEBattery: Identifiable, Equatable {
         String(id.uuidString.prefix(8))
     }
 
-    /// 识别是否具备常见两轮车锂电 BMS 广播特征（支持置顶推荐，但不限制手动选择其他名称车型）
     var isLikelyCompatibleBMS: Bool {
         if hasUARTServiceInAdv || batterySN != nil { return true }
         let upper = name.uppercased()
@@ -88,6 +87,7 @@ final class ChargingAndCareManager: ObservableObject {
 
     func handleSnapshot(_ snap: BatterySnapshot) {
         let prefs = VehiclePreferencesStore.load()
+        careState = LiFePO4CareStore.load()
 
         var careChanged = false
         if snap.isNearFullCharge {
@@ -234,7 +234,7 @@ final class ChargingAndCareManager: ObservableObject {
     }
 }
 
-// MARK: - 2. 亚迪 F403 协议分块读取会话
+// MARK: - 2. 亚迪 F403 协议分块读取会话（保持时序与解码算法不变，升级内存快照零磁盘阻塞）
 nonisolated enum YadiReadBlock: Int, CaseIterable, Sendable {
     case block1 = 0
     case block2 = 1
@@ -277,6 +277,11 @@ final class YadiF403PageSession {
     var deviceName: String = ""
     var batterySN: String?
     var autoPollInterval: TimeInterval? = 3.0
+    var currentMemorySnapshot: BatterySnapshot? = SharedSnapshotStore.load()
+
+    var isActivelyReadingBlock: Bool {
+        inFlightBlock != nil
+    }
 
     private let minSendInterval: TimeInterval = 0.280
     private let blockTimeoutInterval: TimeInterval = 1.250
@@ -310,6 +315,10 @@ final class YadiF403PageSession {
         guard !isDraining, let currentBlock = inFlightBlock else { return }
 
         for byte in data {
+            // 忽略串口透传偶发夹带的回车、换行或空格分隔符，避免误清空已拼装帧头
+            if byte == 0x0D || byte == 0x0A || byte == 0x20 {
+                continue
+            }
             guard let upperHex = Self.toUpperHexASCII(byte) else {
                 asciiBuffer.removeAll()
                 continue
@@ -356,8 +365,9 @@ final class YadiF403PageSession {
                    deviceId: deviceId,
                    deviceName: deviceName,
                    batterySN: batterySN,
-                   previousSnapshot: SharedSnapshotStore.load()
+                   previousSnapshot: currentMemorySnapshot
                ) {
+                currentMemorySnapshot = fastSnap
                 onSnapshotDecoded?(fastSnap, false)
             }
 
@@ -405,12 +415,13 @@ final class YadiF403PageSession {
             deviceId: deviceId,
             deviceName: deviceName,
             batterySN: batterySN,
-            previousSnapshot: SharedSnapshotStore.load()
+            previousSnapshot: currentMemorySnapshot
         ) else {
             abortPageAndDrain(reason: "整页总压或串数越界")
             return
         }
 
+        currentMemorySnapshot = fullSnap
         onSnapshotDecoded?(fullSnap, true)
 
         if let interval = autoPollInterval {
@@ -499,7 +510,7 @@ final class YadiF403PageSession {
     }
 }
 
-// MARK: - 3. 蓝牙多设备扫描、连接校验与前后台功耗调度管理器
+// MARK: - 3. 蓝牙多设备扫描、连接防竞争与前后台功耗调度管理器
 @MainActor
 final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     static let shared = BYDBatteryBLEManager()
@@ -510,10 +521,10 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
     @Published var connectionStatusText: String = "未连接"
     @Published var isConnected: Bool = false
+    @Published var currentRSSI: Int? = nil
     @Published var latestSnapshot: BatterySnapshot? = SharedSnapshotStore.load()
     @Published var lastLog: String = "准备就绪"
 
-    // V1.4 可搜索蓝牙设备列表与绑定记忆状态
     @Published var discoveredDevices: [DiscoveredBLEBattery] = []
     @Published var isScanningList: Bool = false
     @Published var boundDeviceUUIDString: String?
@@ -531,6 +542,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
     private var isAppInForeground = true
     private var isRideActiveInBackground = false
     private var isTargetedReconnectScan = false
+    private var hasPendingSystemReconnect = false
     private var pendingCandidateName: String?
     private var pendingCandidateSN: String?
 
@@ -559,13 +571,16 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         }
 
         pageSession.onSnapshotDecoded = { [weak self] snapshot, isFullPage in
-            self?.latestSnapshot = snapshot
-            self?.lastCompatibilityError = nil
-            self?.lastLog = isFullPage ? "已同步完整电芯数据" : "已极速同步核心参数"
+            guard let self = self else { return }
+            self.latestSnapshot = snapshot
+            self.lastCompatibilityError = nil
+            self.lastLog = isFullPage ? "已同步 124B 完整电芯数据" : "已极速同步 60B 核心参数"
             SharedSnapshotStore.save(snapshot)
             ChargingAndCareManager.shared.handleSnapshot(snapshot)
+            BatteryIntelligenceCenter.shared.processIncomingSnapshot(snapshot, isFullPage: isFullPage)
             if isFullPage {
                 RidingManager.shared.recordLiveBMSSample(snapshot)
+                self.targetPeripheral?.readRSSI()
             }
         }
 
@@ -586,7 +601,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
             if !isConnected, centralManager.state == .poweredOn, boundDeviceUUIDString != nil {
                 connectOrScan()
-            } else if isConnected {
+            } else if isConnected && !pageSession.isActivelyReadingBlock {
                 pageSession.startReadingPage()
             }
         } else {
@@ -609,10 +624,11 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         }
     }
 
-    // MARK: - 定向重连已绑定设备 & 可视化多车型扫描列表
+    // MARK: - 定向重连与可视化扫描列表
     func connectOrScan() {
         guard centralManager.state == .poweredOn else {
-            lastLog = "请确认手机蓝牙已开启"
+            connectionStatusText = "手机蓝牙未开启"
+            lastLog = "请在 iOS 控制中心或系统设置中打开蓝牙"
             return
         }
 
@@ -625,18 +641,27 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
         if let known = centralManager.retrievePeripherals(withIdentifiers: [uuid]).first {
             let label = boundDeviceName ?? known.name ?? String(uuidStr.prefix(8))
-            connectionStatusText = "自动重连 \(label)..."
-            lastLog = "正在定向连接已绑定电池 \(label)"
+            connectionStatusText = "正在重连 \(label)..."
+            lastLog = "正在定向握手（若靠近仍连不上，请确认微信后台已划掉电池小程序）"
             pendingCandidateName = label
             targetPeripheral = known
             known.delegate = self
+            hasPendingSystemReconnect = true
             centralManager.connect(known, options: nil)
+
+            // 定向连接 6 秒未响应提示（防无限静默挂起让用户困惑）
+            scanTimeoutTask?.cancel()
+            scanTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, let self = self, !self.isConnected else { return }
+                self.connectionStatusText = "未在附近响应"
+                self.lastLog = "不在蓝牙范围内，或单路蓝牙正被微信后台小程序占用"
+            }
         } else {
-            // 系统蓝牙缓存刷新后通过定向 UUID 广播找回已绑定电池
             isTargetedReconnectScan = true
             isScanningList = false
             connectionStatusText = "正在寻找已绑定电池..."
-            lastLog = "请靠近车辆（确保后台已关闭占用蓝牙的小程序）"
+            lastLog = "请靠近车辆 1~2 米内（确保后台已关闭电池小程序）"
             centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
 
             scanTimeoutTask?.cancel()
@@ -645,13 +670,12 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
                 guard !Task.isCancelled, let self = self, self.isTargetedReconnectScan, !self.isConnected else { return }
                 self.isTargetedReconnectScan = false
                 self.centralManager.stopScan()
-                self.connectionStatusText = "未在附近发现已绑定电池"
-                self.lastLog = "靠近车辆后点刷新，或点“搜索 / 切换电池”重新选择"
+                self.connectionStatusText = "未在附近发现电池"
+                self.lastLog = "距离过远或蓝牙被占用，靠近后点刷新或重新搜索"
             }
         }
     }
 
-    /// 启动可视化设备列表扫描（支持扫描不同命名规则的两轮车 BMS 蓝牙模块）
     func startInteractiveDeviceScan() {
         guard centralManager.state == .poweredOn else {
             lastLog = "请先在系统设置或控制中心开启蓝牙"
@@ -661,15 +685,21 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         scanTimeoutTask?.cancel()
         isTargetedReconnectScan = false
         lastCompatibilityError = nil
+
+        // 显式取消未完成的后台挂起重连请求，防止扫描期间旧连接回调并发抢占
+        if !isConnected, hasPendingSystemReconnect, let pending = targetPeripheral {
+            centralManager.cancelPeripheralConnection(pending)
+            hasPendingSystemReconnect = false
+        }
+
         discoveredDevices.removeAll()
 
-        // 若当前已有连接中的设备，先置顶放入列表方便查看状态
         if isConnected, let current = targetPeripheral {
             let item = DiscoveredBLEBattery(
                 id: current.identifier,
                 peripheral: current,
                 name: current.name ?? boundDeviceName ?? "当前已连接电池",
-                rssi: -50,
+                rssi: currentRSSI ?? -55,
                 batterySN: latestSnapshot?.batterySN,
                 hasUARTServiceInAdv: true,
                 lastSeen: Date()
@@ -701,16 +731,16 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         }
     }
 
-    /// 用户从搜索列表中手动点击某台蓝牙设备发起连接
     func selectAndConnect(_ item: DiscoveredBLEBattery) {
         stopInteractiveDeviceScan()
         lastCompatibilityError = nil
 
-        if isConnected, let current = targetPeripheral, current.identifier != item.id {
+        if let current = targetPeripheral, current.identifier != item.id {
             pageSession.stop()
             centralManager.cancelPeripheralConnection(current)
             isConnected = false
             isPollingStarted = false
+            hasPendingSystemReconnect = false
         }
 
         targetPeripheral = item.peripheral
@@ -718,6 +748,8 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         pendingCandidateName = item.name
         pendingCandidateSN = item.batterySN
         pageSession.batterySN = item.batterySN
+        currentRSSI = item.rssi
+        hasPendingSystemReconnect = true
 
         connectionStatusText = "正在连接 \(item.name)..."
         lastLog = "正在握手并校验 BMS 串口特征 (6E400001)..."
@@ -739,7 +771,9 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             connectOrScan()
             return
         }
-        pageSession.startReadingPage()
+        if !pageSession.isActivelyReadingBlock {
+            pageSession.startReadingPage()
+        }
     }
 
     func disconnect() {
@@ -747,6 +781,9 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         backgroundDisconnectTask?.cancel()
         isTargetedReconnectScan = false
         isScanningList = false
+        hasPendingSystemReconnect = false
+        currentRSSI = nil
+
         if centralManager.state == .poweredOn {
             centralManager.stopScan()
             if let p = targetPeripheral {
@@ -761,12 +798,18 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
     }
 
     func injectSimulatorSample() {
-        let sample = BatterySnapshot.sampleFromRealCapture
+        injectDebugScenario(.healthyCommute)
+    }
+
+    func injectDebugScenario(_ scenario: DebugSampleScenario) {
+        let sample = BatteryIntelligenceCenter.buildDebugSnapshot(for: scenario, previous: latestSnapshot)
         latestSnapshot = sample
+        pageSession.currentMemorySnapshot = sample
         SharedSnapshotStore.save(sample, forceReloadWidget: true)
         SharedRideStore.save(.sample, forceReloadWidget: true)
         ChargingAndCareManager.shared.handleSnapshot(sample)
-        lastLog = "已注入实车电池与骑行样本"
+        BatteryIntelligenceCenter.shared.processIncomingSnapshot(sample, isFullPage: true)
+        lastLog = "已注入测试场景：\(scenario.rawValue)"
     }
 
     // MARK: - CBCentralManagerDelegate
@@ -781,6 +824,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         } else {
             isConnected = false
             isScanningList = false
+            currentRSSI = nil
             connectionStatusText = "蓝牙未开启"
         }
     }
@@ -789,7 +833,6 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
-        // 模式 A：已绑定电池的后台/启动定向重连
         if isTargetedReconnectScan {
             guard peripheral.identifier.uuidString == boundDeviceUUIDString else { return }
             if let sn = Self.extractPrintableSN(from: advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data) {
@@ -800,13 +843,13 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             central.stopScan()
             targetPeripheral = peripheral
             peripheral.delegate = self
+            hasPendingSystemReconnect = true
             let label = boundDeviceName ?? peripheral.name ?? "爱车电池"
             connectionStatusText = "正在连接 \(label)..."
             central.connect(peripheral, options: nil)
             return
         }
 
-        // 模式 B：交互式可搜索设备列表收集
         guard isScanningList else { return }
 
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -817,7 +860,6 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         let hasUART = advServices.contains(Self.serviceUUID)
         let sn = Self.extractPrintableSN(from: advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
 
-        // 过滤既无名称又无 BMS 服务/序列号特征的匿名信标，保持列表干净可读
         guard !resolvedName.isEmpty || hasUART || sn != nil else { return }
 
         let displayName = resolvedName.isEmpty ? "未命名 BMS (\(String(peripheral.identifier.uuidString.prefix(6))))" : resolvedName
@@ -863,7 +905,6 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         }
     }
 
-    /// 从广播厂商字段安全提取可打印 ASCII 电池序列号（过滤苹果 Continuity 等二进制广播噪声）
     private static func extractPrintableSN(from data: Data?) -> String? {
         guard let data = data, data.count >= 10 else { return nil }
         let slice = data.prefix(24)
@@ -885,23 +926,30 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        scanTimeoutTask?.cancel()
+        hasPendingSystemReconnect = false
         isConnected = true
         isPollingStarted = false
         rxCharacteristic = nil
         let label = pendingCandidateName ?? peripheral.name ?? boundDeviceName ?? "电池"
         connectionStatusText = "正在校验 \(label)..."
+        peripheral.readRSSI()
         peripheral.discoverServices([Self.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        hasPendingSystemReconnect = false
         isConnected = false
+        currentRSSI = nil
         connectionStatusText = "连接未成功"
-        lastLog = error?.localizedDescription ?? "未知蓝牙连接错误"
+        lastLog = error?.localizedDescription ?? "请确认距离在 2 米内且其他小程序未占用蓝牙"
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        hasPendingSystemReconnect = false
         isConnected = false
         isPollingStarted = false
+        currentRSSI = nil
         pageSession.stop()
         ChargingAndCareManager.shared.handleBLEDisconnected()
 
@@ -913,15 +961,22 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
         connectionStatusText = "已离开蓝牙范围"
         if let error = error {
-            lastLog = "蓝牙断开: \(error.localizedDescription)"
+            lastLog = "蓝牙已断开（\(error.localizedDescription)）"
         }
 
-        if (RidingManager.shared.isRecording || isRideActiveInBackground),
+        if !isScanningList,
+           (RidingManager.shared.isRecording || isRideActiveInBackground),
            peripheral.identifier.uuidString == boundDeviceUUIDString {
             targetPeripheral = peripheral
             peripheral.delegate = self
+            hasPendingSystemReconnect = true
             central.connect(peripheral, options: nil)
         }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil, RSSI.intValue < 0, RSSI.intValue != 127 else { return }
+        currentRSSI = RSSI.intValue
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -953,7 +1008,6 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             return
         }
 
-        // 服务与读写特征均校验通过，正式持久化绑定该设备 UUID 与名称
         let confirmedName = pendingCandidateName ?? peripheral.name ?? "BYD Battery"
         defaults.set(peripheral.identifier.uuidString, forKey: savedUUIDKey)
         defaults.set(confirmedName, forKey: savedNameKey)
