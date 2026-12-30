@@ -1,0 +1,66 @@
+name: BYDBatteryMonitor
+options:
+  bundleIdPrefix: com.bydtool
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "1.5.0"
+
+targets:
+  BYDBatteryMonitor:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: BYDBatteryMonitor
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bydtool.BYDBatteryMonitor
+        INFOPLIST_FILE: BYDBatteryMonitor/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: BYDBatteryMonitor/BYDBatteryMonitor.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        ENABLE_PREVIEWS: YES
+    dependencies:
+      - target: BYDBatteryWidgetExtension
+        embed: true
+
+  BYDBatteryWidgetExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: BYDBatteryWidget
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: BYDBatteryMonitor/FileBatteryShared.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bydtool.BYDBatteryMonitor.BYDBatteryWidget
+        INFOPLIST_FILE: BYDBatteryWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: BYDBatteryWidgetExtension.entitlements
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME: WidgetBackground
+        SKIP_INSTALL: YES
+
+schemes:
+  BYDBatteryMonitor:
+    build:
+      targets:
+        BYDBatteryMonitor: all
+        BYDBatteryWidgetExtension: all

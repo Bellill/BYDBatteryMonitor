@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 permissions:
   contents: write
 
@@ -16,6 +19,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prepare Xcode & project format compatibility
+        run: |
+          echo "Installed Xcode versions on runner:"
+          ls -d /Applications/Xcode*.app || true
+
+          XCODE27=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE27" ]; then
+            echo "Found Xcode 27: $XCODE27"
+            sudo xcode-select -s "$XCODE27/Contents/Developer"
+          elif [ ! -f "BYDBatteryMonitor.xcodeproj/project.pbxproj" ]; then
+            echo "Runner uses Xcode 26.x and project.pbxproj is absent; generating compatible project via XcodeGen..."
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+            rm -rf BYDBatteryMonitor.xcodeproj
+            xcodegen generate
+          fi
+
+          xcodebuild -version
+
       - name: Build unsigned Release app
         run: |
           xcodebuild clean build \
@@ -23,7 +46,9 @@ jobs:
             -scheme BYDBatteryMonitor \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=18.0 \
             DEVELOPMENT_TEAM="" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
