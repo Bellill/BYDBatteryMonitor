@@ -53,6 +53,16 @@
 > 本项目已将蓝牙扫描连接层（`BluetoothEngine.swift`）与字节流解码层（`FileBatteryShared.swift` 中的 `YadiCalibratedDecoder`）解耦。若您的电池采用小象（JBD）、极空（JK-BMS）、达锂（Daly）或其他私有串口协议，欢迎参考 `YadiCalibratedDecoder` 提交 PR 扩展新的协议解码器。
 
 ---
+## 免 Xcode 手机直接下载安装 (.ipa)
+
+如果您没有 Mac 电脑或不想配置 Xcode 编译环境，可直接下载本仓库自动构建的 `.ipa` 安装包自签安装：
+
+- **最新版 `.ipa` 直接下载**：[点击下载 BYDBatteryMonitor.ipa](https://github.com/Bellill/BYDBatteryMonitor/releases/latest/download/BYDBatteryMonitor.ipa)
+
+### 常见自签安装方式
+1. **iPhone 本机安装与免电脑续签（SideStore）**：手机配置好 [SideStore](https://sidestore.io/) 后，在 iPhone Safari 点击上方链接下载 `BYDBatteryMonitor.ipa`，通过系统分享菜单导入 SideStore 即可用个人免费 Apple ID 完成签名安装（连 Wi-Fi 即可在手机内自动续期 7 天证书）。
+2. **Windows / Mac 电脑辅助自签（Sideloadly / AltStore / 爱思助手）**：在电脑下载上方 `.ipa` 文件，手机连上数据线，使用 Sideloadly 的 Apple ID 签名功能一键装入手机。
+3. **注意事项**：使用免费个人 Apple ID 自签 `.ipa` 时，签名工具通常会移除跨进程 `App Groups` 权限（或在弹窗询问时请选择保留主应用 / 移除小组件扩展）。应用已内置沙盒自动降级保护，主程序内的蓝牙 BMS 监控、骑行码表、轨迹记录与本地通知均可正常使用。
 
 ## 编译与真机安装指南
 
