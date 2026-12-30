@@ -4,6 +4,11 @@
 一款基于 **SwiftUI + CoreBluetooth + WidgetKit + ActivityKit** 原生开发的两轮电动车智能锂电池监控与骑行轨迹应用。纯本地蓝牙直连电池保护板（BMS），无后台服务器、不上传位置与车辆隐私数据，支持桌面/锁屏小组件、离线推算充电灵动岛以及机电融合骑行记录。
 
 ---
+## 实机界面预览
+
+| 爱车骑行座舱 | 电池管家与均衡谱 | 行程与机电曲线 | 桌面与锁屏组件 |
+| :---: | :---: | :---: | :---: |
+| <img src="screenshots/cockpit.png" width="200" /> | <img src="screenshots/battery.png" width="200" /> | <img src="screenshots/footprints.png" width="200" /> | <img src="screenshots/widgets.jpg" width="200" /> |
 
 ## 核心功能特性
 
