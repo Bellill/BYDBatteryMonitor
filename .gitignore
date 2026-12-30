@@ -1,0 +1,16 @@
+# macOS 系统隐藏文件
+.DS_Store
+
+# Xcode 个人用户本地状态与编译缓存
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager 缓存（若后续引入）
+.build/
+.swiftpm/

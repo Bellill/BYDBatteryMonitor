@@ -1,0 +1,544 @@
+import WidgetKit
+import SwiftUI
+import AppIntents
+import ActivityKit
+
+struct RefreshBatteryIntent: AppIntent {
+    static let title: LocalizedStringResource = "刷新电池组件"
+
+    func perform() async throws -> some IntentResult {
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+nonisolated struct BatteryTimelineEntry: TimelineEntry {
+    let date: Date
+    let snapshot: BatterySnapshot?
+    let rideSummary: RideWidgetSummary?
+    let prefs: VehiclePreferences
+    let isStale: Bool
+}
+
+nonisolated struct BatteryTimelineProvider: TimelineProvider {
+    private let staleThreshold: TimeInterval = 15 * 60
+
+    func placeholder(in context: Context) -> BatteryTimelineEntry {
+        BatteryTimelineEntry(
+            date: Date(),
+            snapshot: .sampleFromRealCapture,
+            rideSummary: .sample,
+            prefs: .default,
+            isStale: false
+        )
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (BatteryTimelineEntry) -> Void) {
+        let snap = SharedSnapshotStore.load() ?? .sampleFromRealCapture
+        let ride = SharedRideStore.load() ?? .sample
+        let prefs = VehiclePreferencesStore.load()
+        completion(BatteryTimelineEntry(date: Date(), snapshot: snap, rideSummary: ride, prefs: prefs, isStale: false))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<BatteryTimelineEntry>) -> Void) {
+        let now = Date()
+        let ride = SharedRideStore.load()
+        let prefs = VehiclePreferencesStore.load()
+        guard let snap = SharedSnapshotStore.load() else {
+            let empty = BatteryTimelineEntry(date: now, snapshot: nil, rideSummary: ride, prefs: prefs, isStale: true)
+            completion(Timeline(entries: [empty], policy: .never))
+            return
+        }
+
+        let age = now.timeIntervalSince(snap.timestamp)
+        if age < staleThreshold {
+            let freshEntry = BatteryTimelineEntry(date: now, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: false)
+            let expireDate = snap.timestamp.addingTimeInterval(staleThreshold)
+            let staleEntry = BatteryTimelineEntry(date: expireDate, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: true)
+            completion(Timeline(entries: [freshEntry, staleEntry], policy: .after(expireDate.addingTimeInterval(1800))))
+        } else {
+            let staleEntry = BatteryTimelineEntry(date: now, snapshot: snap, rideSummary: ride, prefs: prefs, isStale: true)
+            completion(Timeline(entries: [staleEntry], policy: .after(now.addingTimeInterval(1800))))
+        }
+    }
+}
+
+// MARK: - 视觉辅助与渐变圆环
+enum WidgetVisual {
+    static let emerald = Color(red: 0.07, green: 0.72, blue: 0.48)
+    static let chargeBlue = Color(red: 0.14, green: 0.58, blue: 0.96)
+
+    static func accent(for snap: BatterySnapshot?, prefs: VehiclePreferences, isStale: Bool) -> Color {
+        guard let snap = snap else { return emerald }
+        if snap.currentAmps > 0.25 && !isStale { return chargeBlue }
+        if (snap.socExact ?? 0) <= prefs.lowBatteryWarningPercent { return .orange }
+        return emerald
+    }
+}
+
+struct WidgetCardBackground: View {
+    let entry: BatteryTimelineEntry
+
+    var body: some View {
+        let tint = WidgetVisual.accent(for: entry.snapshot, prefs: entry.prefs, isStale: entry.isStale)
+        ZStack {
+            Color(.systemBackground)
+            LinearGradient(
+                colors: [tint.opacity(entry.isStale ? 0.06 : 0.14), Color.clear],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+}
+
+struct BatterySOCRing: View {
+    let soc: Double
+    let accent: Color
+    let isCharging: Bool
+    let lineWidth: CGFloat
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(accent.opacity(0.16), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: min(max(soc / 100.0, 0.03), 1))
+                .stroke(
+                    AngularGradient(colors: [accent.opacity(0.8), accent], center: .center),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(-90))
+
+            VStack(spacing: 0) {
+                if isCharging {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(accent)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    Text(String(format: "%.0f", soc))
+                        .font(.system(.title3, design: .rounded, weight: .heavy))
+                        .monospacedDigit()
+                    Text("%")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+struct BYDBatteryWidgetEntryView: View {
+    @Environment(\.widgetFamily) var family
+    let entry: BatteryTimelineEntry
+
+    var body: some View {
+        if let snap = entry.snapshot {
+            switch family {
+            case .systemSmall:
+                smallView(snap, ride: entry.rideSummary)
+            case .systemMedium:
+                mediumView(snap, ride: entry.rideSummary)
+            case .accessoryCircular:
+                lockCircularView(snap)
+            case .accessoryRectangular:
+                lockRectangularView(snap, ride: entry.rideSummary)
+            default:
+                largeView(snap, ride: entry.rideSummary)
+            }
+        } else {
+            emptyWidgetView
+        }
+    }
+
+    private var emptyWidgetView: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "bicycle.circle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(WidgetVisual.emerald)
+            Text("打开 App 连接爱车")
+                .font(.system(.caption, design: .rounded, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func lockCircularView(_ snap: BatterySnapshot) -> some View {
+        let soc = min(max(snap.socExact ?? 0, 0), 100)
+        return Gauge(value: soc, in: 0...100) {
+            Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bicycle")
+        } currentValueLabel: {
+            Text("\(Int(soc.rounded()))%")
+                .font(.system(.caption, design: .rounded, weight: .bold))
+        }
+        .gaugeStyle(.accessoryCircular)
+    }
+
+    private func lockRectangularView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+        let soc = min(max(snap.socExact ?? 0, 0), 100)
+        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bicycle")
+                    .font(.caption2)
+                Text(snap.displayTitle(prefs: entry.prefs))
+                    .font(.system(.headline, design: .rounded, weight: .bold))
+                    .lineLimit(1)
+                Spacer()
+                if let temp = ride?.outdoorTempC {
+                    Text(String(format: "%.0f°C", temp))
+                        .font(.caption2.weight(.semibold))
+                }
+            }
+            Text("余电 \(Int(soc.rounded()))% · 可骑约 \(rangeKm) km")
+                .font(.system(.caption, design: .rounded, weight: .medium))
+            ProgressView(value: soc, total: 100)
+        }
+    }
+
+    private func smallView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+        let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
+        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(entry.isStale ? Color.orange : Color.green)
+                    .frame(width: 6, height: 6)
+                Text(snap.displayTitle(prefs: entry.prefs))
+                    .font(.system(.caption, design: .rounded, weight: .bold))
+                    .lineLimit(1)
+                Spacer()
+                if let outTemp = ride?.outdoorTempC {
+                    Text(String(format: "%.0f°", outTemp))
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            HStack(spacing: 10) {
+                BatterySOCRing(
+                    soc: snap.socExact ?? 0,
+                    accent: accent,
+                    isCharging: snap.currentAmps > 0.25,
+                    lineWidth: 7.5
+                )
+                .frame(width: 56, height: 56)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                        Text("\(rangeKm)")
+                            .font(.system(.title3, design: .rounded, weight: .heavy))
+                            .monospacedDigit()
+                        Text("km")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("预估可骑")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.1fV", snap.totalVoltage))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(accent)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Text("\(snap.timestamp, style: .relative)前")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button(intent: RefreshBatteryIntent()) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func mediumView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+        let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
+        let rangeKm = snap.smartEstimatedRangeKm(prefs: entry.prefs)
+
+        return HStack(spacing: 14) {
+            VStack(spacing: 6) {
+                BatterySOCRing(
+                    soc: snap.socExact ?? 0,
+                    accent: accent,
+                    isCharging: snap.currentAmps > 0.25,
+                    lineWidth: 8.5
+                )
+                .frame(width: 68, height: 68)
+
+                Text(snap.friendlyStateText)
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(accent.opacity(0.14), in: Capsule())
+
+                Text("\(snap.timestamp, style: .relative)前")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 92)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 5) {
+                    Text(snap.displayTitle(prefs: entry.prefs))
+                        .font(.system(.subheadline, design: .rounded, weight: .bold))
+                        .lineLimit(1)
+                    Text(entry.isStale ? "缓存" : "在线")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(entry.isStale ? .secondary : accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((entry.isStale ? Color.gray : accent).opacity(0.14), in: Capsule())
+                    Spacer()
+                    if let outTemp = ride?.outdoorTempC {
+                        HStack(spacing: 2) {
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 9))
+                            Text(String(format: "%.0f°C", outTemp))
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                        }
+                        .foregroundStyle(.orange)
+                    }
+                    Button(intent: RefreshBatteryIntent()) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    GridRow {
+                        tintedPillCell(icon: "road.lanes", tint: accent, title: "预估续航", value: "约 \(rangeKm) km")
+                        tintedPillCell(icon: "bolt.fill", tint: .blue, title: "总压 / 功率", value: String(format: "%.1fV·%.0fW", snap.totalVoltage, snap.powerWatts))
+                    }
+                    GridRow {
+                        tintedPillCell(icon: "thermometer.medium", tint: .orange, title: "电池 / 室外", value: String(format: "%.0f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--"))
+                        tintedPillCell(icon: "bicycle", tint: .indigo, title: "累计总里程", value: String(format: "%.0f km", ride?.totalOdometerKm ?? 0))
+                    }
+                }
+            }
+        }
+    }
+
+    private func largeView(_ snap: BatterySnapshot, ride: RideWidgetSummary?) -> some View {
+        let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            mediumView(snap, ride: ride)
+
+            Divider().opacity(0.5)
+
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    tintedPillCell(icon: "battery.100", tint: accent, title: "剩余容量", value: String(format: "%.2f / %.0fAh", snap.remainingAh, snap.ratedAh))
+                    tintedPillCell(icon: "waveform.path.ecg", tint: .teal, title: "电芯压差", value: snap.cellDeltaMV.map { "\($0) mV · 均衡" } ?? "--")
+                    tintedPillCell(icon: "checkmark.shield.fill", tint: .green, title: "电池健康", value: snap.hasHardwareFault ? "需检查" : "状态极佳")
+                }
+                GridRow {
+                    tintedPillCell(icon: "trophy.fill", tint: .yellow, title: "历史最高速", value: String(format: "%.1f km/h", ride?.allTimeMaxSpeedKmh ?? 0))
+                    tintedPillCell(icon: "mountain.2.fill", tint: .cyan, title: "累计总爬升", value: String(format: "+%.0f m", ride?.allTimeClimbMeters ?? 0))
+                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "循环次数", value: "\(snap.cycleCount ?? 0) 次")
+                }
+            }
+
+            if let cells = snap.cellVoltages?.compactMap({ $0 }), !cells.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(snap.cellCount ?? cells.count)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let minV = cells.min(), let maxV = cells.max() {
+                            Text(String(format: "%.3fV ~ %.3fV", minV, maxV))
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(alignment: .bottom, spacing: 4) {
+                        let minBase = (cells.min() ?? 3.20) - 0.015
+                        let span = max((cells.max() ?? 3.35) - minBase, 0.03)
+                        ForEach(Array(cells.enumerated()), id: \.offset) { idx, v in
+                            let ratio = min(max((v - minBase) / span, 0.28), 1.0)
+                            VStack(spacing: 2) {
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(accent.opacity(entry.isStale ? 0.45 : 0.88))
+                                    .frame(height: 22 * ratio)
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 7, weight: .medium, design: .rounded))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .bottom)
+                        }
+                    }
+                    .frame(height: 32, alignment: .bottom)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func tintedPillCell(icon: String, tint: Color, title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.038), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+}
+
+struct BYDBatteryWidget: Widget {
+    let kind: String = "BYDBatteryWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: BatteryTimelineProvider()) { entry in
+            BYDBatteryWidgetEntryView(entry: entry)
+                .environment(\.locale, Locale(identifier: "zh-Hans"))
+                .containerBackground(for: .widget) {
+                    WidgetCardBackground(entry: entry)
+                }
+        }
+        .configurationDisplayName("比亚迪电池与爱车管家")
+        .description("桌面与锁屏查看电量、智能续航、室外温度及骑行里程。")
+        .supportedFamilies([
+            .systemSmall,
+            .systemMedium,
+            .systemLarge,
+            .accessoryCircular,
+            .accessoryRectangular
+        ])
+    }
+}
+
+// MARK: - V1.3 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
+struct BYDChargingLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: ChargingActivityAttributes.self) { context in
+            let state = context.state
+            let safeEnd = max(state.estimatedFullDate, state.anchorDate.addingTimeInterval(60))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: "bolt.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(WidgetVisual.chargeBlue)
+                    Text("\(context.attributes.vehicleName) · 充电中")
+                        .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    Spacer()
+                    Text(state.isLiveBLE ? "蓝牙直连" : "离线推算")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(state.isLiveBLE ? WidgetVisual.chargeBlue : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((state.isLiveBLE ? WidgetVisual.chargeBlue : Color.orange).opacity(0.16), in: Capsule())
+                }
+
+                HStack(alignment: .lastTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("预计充满倒计时")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(timerInterval: state.anchorDate...safeEnd, countsDown: true)
+                            .font(.system(.title2, design: .rounded, weight: .heavy))
+                            .monospacedDigit()
+                            .foregroundStyle(WidgetVisual.chargeBlue)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("预计 \(safeEnd.formatted(date: .omitted, time: .shortened)) 充满")
+                            .font(.system(.caption, design: .rounded, weight: .bold))
+                        Text(String(format: "起始 %.0f%% · %.0fW · 电芯 %.0f°C", state.anchorSOC, state.chargingWatts, state.cellTempC))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(16)
+            .activityBackgroundTint(Color(.secondarySystemBackground))
+        } dynamicIsland: { context in
+            let state = context.state
+            let safeEnd = max(state.estimatedFullDate, state.anchorDate.addingTimeInterval(60))
+
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.fill")
+                            .foregroundStyle(.cyan)
+                        Text(context.attributes.vehicleName)
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                    }
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text(state.isLiveBLE ? "实时" : "推算")
+                        .font(.caption2.bold())
+                        .foregroundStyle(state.isLiveBLE ? .cyan : .orange)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("距离充满还需")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            Text(timerInterval: state.anchorDate...safeEnd, countsDown: true)
+                                .font(.system(.headline, design: .rounded, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.cyan)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("预计 \(safeEnd.formatted(date: .omitted, time: .shortened)) 充满")
+                                .font(.caption.bold())
+                            Text(String(format: "%.0f W (%.1f A)", state.chargingWatts, state.chargingAmps))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            } compactLeading: {
+                Image(systemName: "bolt.fill")
+                    .foregroundStyle(.cyan)
+            } compactTrailing: {
+                Text(timerInterval: state.anchorDate...safeEnd, countsDown: true)
+                    .monospacedDigit()
+                    .font(.caption2.bold())
+                    .foregroundStyle(.cyan)
+                    .frame(maxWidth: 52)
+            } minimal: {
+                Image(systemName: "bolt.fill")
+                    .foregroundStyle(.cyan)
+            }
+        }
+    }
+}
