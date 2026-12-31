@@ -3,8 +3,11 @@ import SwiftUI
 import AppIntents
 import ActivityKit
 
-struct RefreshBatteryIntent: AppIntent {
-    static let title: LocalizedStringResource = "同步最新电池快照"
+// MARK: - 1. 小组件刷新与多电池选择配置 Intent
+nonisolated struct RefreshBatteryIntent: AppIntent {
+    static var title: LocalizedStringResource { "同步最新电池快照" }
+
+    init() {}
 
     func perform() async throws -> some IntentResult {
         WidgetCenter.shared.reloadAllTimelines()
@@ -12,6 +15,84 @@ struct RefreshBatteryIntent: AppIntent {
     }
 }
 
+nonisolated struct WidgetBatteryEntity: AppEntity, Identifiable, Sendable {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        TypeDisplayRepresentation(name: "电池档案")
+    }
+    static var defaultQuery: WidgetBatteryEntityQuery {
+        WidgetBatteryEntityQuery()
+    }
+
+    let id: String
+    let name: String
+    let detail: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(
+            title: "\(name)",
+            subtitle: "\(detail)"
+        )
+    }
+
+    static var autoFollow: WidgetBatteryEntity {
+        WidgetBatteryEntity(
+            id: "auto",
+            name: "自动跟随当前电池",
+            detail: "显示最近一次连接或主页切换的电池"
+        )
+    }
+}
+
+nonisolated struct WidgetBatteryEntityQuery: EntityQuery, Sendable {
+    init() {}
+
+    func entities(for identifiers: [WidgetBatteryEntity.ID]) async throws -> [WidgetBatteryEntity] {
+        let all = buildOptions()
+        return identifiers.compactMap { id in
+            all.first(where: { $0.id == id })
+        }
+    }
+
+    func suggestedEntities() async throws -> [WidgetBatteryEntity] {
+        buildOptions()
+    }
+
+    func defaultResult() async -> WidgetBatteryEntity? {
+        .autoFollow
+    }
+
+    private func buildOptions() -> [WidgetBatteryEntity] {
+        var list: [WidgetBatteryEntity] = [.autoFollow]
+        let profiles = BatteryProfileStore.loadAll()
+        let snapshots = SharedSnapshotStore.loadAllByDevice()
+
+        for p in profiles {
+            let socPrefix: String = {
+                if let soc = snapshots[p.deviceId]?.socExact {
+                    return String(format: "%.0f%% · ", soc)
+                }
+                return ""
+            }()
+            list.append(WidgetBatteryEntity(
+                id: p.deviceId,
+                name: p.displayName,
+                detail: "\(socPrefix)\(String(format: "%.0fAh", p.ratedAh)) · \(p.shortIdentifierText)"
+            ))
+        }
+        return list
+    }
+}
+
+nonisolated struct SelectBatteryWidgetIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource { "选择监控电池" }
+
+    @Parameter(title: "目标电池")
+    var targetBattery: WidgetBatteryEntity?
+
+    init() {}
+}
+
+// MARK: - 2. 时间线实体与多电池 AppIntentTimelineProvider
 nonisolated struct BatteryTimelineEntry: TimelineEntry {
     let date: Date
     let snapshot: BatterySnapshot?
@@ -19,13 +100,14 @@ nonisolated struct BatteryTimelineEntry: TimelineEntry {
     let rideSummary: RideWidgetSummary?
     let prefs: VehiclePreferences
     let freshness: SnapshotFreshness
+    let isPinnedBattery: Bool
 
     var isStale: Bool {
         freshness.isStaleForDisplay
     }
 }
 
-nonisolated struct BatteryTimelineProvider: TimelineProvider {
+nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
     private let staleThreshold: TimeInterval = 15 * 60
     private let expiredThreshold: TimeInterval = 24 * 3600
 
@@ -39,55 +121,55 @@ nonisolated struct BatteryTimelineProvider: TimelineProvider {
             prediction: pred,
             rideSummary: .sample,
             prefs: prefs,
-            freshness: .recent
+            freshness: .recent,
+            isPinnedBattery: false
         )
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (BatteryTimelineEntry) -> Void) {
-        let snap = SharedSnapshotStore.load() ?? .sampleFromRealCapture
+    func snapshot(for configuration: SelectBatteryWidgetIntent, in context: Context) async -> BatteryTimelineEntry {
+        let resolved = resolveTargetSnapshotAndPrefs(for: configuration)
+        let snap = resolved.snapshot ?? .sampleFromRealCapture
         let ride = SharedRideStore.load() ?? .sample
-        let prefs = VehiclePreferencesStore.load()
-        let care = LiFePO4CareStore.load()
         let pred = RangePredictionEngine.predict(
             snapshot: snap,
-            prefs: prefs,
-            care: care,
+            prefs: resolved.prefs,
+            care: resolved.care,
             referenceAvgSpeedKmh: ride.lastAvgSpeedKmh > 5 ? ride.lastAvgSpeedKmh : 22.0
         )
         let freshness = snap.freshness(isConnected: false, now: Date())
-        completion(BatteryTimelineEntry(
+        return BatteryTimelineEntry(
             date: Date(),
             snapshot: snap,
             prediction: pred,
             rideSummary: ride,
-            prefs: prefs,
-            freshness: freshness
-        ))
+            prefs: resolved.prefs,
+            freshness: freshness,
+            isPinnedBattery: resolved.isPinned
+        )
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<BatteryTimelineEntry>) -> Void) {
+    func timeline(for configuration: SelectBatteryWidgetIntent, in context: Context) async -> Timeline<BatteryTimelineEntry> {
         let now = Date()
         let ride = SharedRideStore.load()
-        let prefs = VehiclePreferencesStore.load()
-        let care = LiFePO4CareStore.load()
+        let resolved = resolveTargetSnapshotAndPrefs(for: configuration)
 
-        guard let snap = SharedSnapshotStore.load() else {
+        guard let snap = resolved.snapshot else {
             let empty = BatteryTimelineEntry(
                 date: now,
                 snapshot: nil,
                 prediction: nil,
                 rideSummary: ride,
-                prefs: prefs,
-                freshness: .expiredCache
+                prefs: resolved.prefs,
+                freshness: .expiredCache,
+                isPinnedBattery: resolved.isPinned
             )
-            completion(Timeline(entries: [empty], policy: .never))
-            return
+            return Timeline(entries: [empty], policy: .never)
         }
 
         let pred = RangePredictionEngine.predict(
             snapshot: snap,
-            prefs: prefs,
-            care: care,
+            prefs: resolved.prefs,
+            care: resolved.care,
             referenceAvgSpeedKmh: (ride?.lastAvgSpeedKmh ?? 0) > 5 ? (ride?.lastAvgSpeedKmh ?? 22.0) : 22.0
         )
 
@@ -101,8 +183,9 @@ nonisolated struct BatteryTimelineProvider: TimelineProvider {
                 snapshot: snap,
                 prediction: pred,
                 rideSummary: ride,
-                prefs: prefs,
-                freshness: currentFreshness
+                prefs: resolved.prefs,
+                freshness: currentFreshness,
+                isPinnedBattery: resolved.isPinned
             ))
             let offlineDate = snap.timestamp.addingTimeInterval(staleThreshold)
             entries.append(BatteryTimelineEntry(
@@ -110,19 +193,21 @@ nonisolated struct BatteryTimelineProvider: TimelineProvider {
                 snapshot: snap,
                 prediction: pred,
                 rideSummary: ride,
-                prefs: prefs,
-                freshness: .offlineCache
+                prefs: resolved.prefs,
+                freshness: .offlineCache,
+                isPinnedBattery: resolved.isPinned
             ))
             let nextReload = offlineDate.addingTimeInterval(1800)
-            completion(Timeline(entries: entries, policy: .after(nextReload)))
+            return Timeline(entries: entries, policy: .after(nextReload))
         } else if age < expiredThreshold {
             entries.append(BatteryTimelineEntry(
                 date: now,
                 snapshot: snap,
                 prediction: pred,
                 rideSummary: ride,
-                prefs: prefs,
-                freshness: .offlineCache
+                prefs: resolved.prefs,
+                freshness: .offlineCache,
+                isPinnedBattery: resolved.isPinned
             ))
             let expiredDate = snap.timestamp.addingTimeInterval(expiredThreshold)
             if expiredDate.timeIntervalSince(now) <= 3600 * 6 {
@@ -131,26 +216,46 @@ nonisolated struct BatteryTimelineProvider: TimelineProvider {
                     snapshot: snap,
                     prediction: pred,
                     rideSummary: ride,
-                    prefs: prefs,
-                    freshness: .expiredCache
+                    prefs: resolved.prefs,
+                    freshness: .expiredCache,
+                    isPinnedBattery: resolved.isPinned
                 ))
             }
-            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(1800))))
+            return Timeline(entries: entries, policy: .after(now.addingTimeInterval(1800)))
         } else {
             let expiredEntry = BatteryTimelineEntry(
                 date: now,
                 snapshot: snap,
                 prediction: pred,
                 rideSummary: ride,
-                prefs: prefs,
-                freshness: .expiredCache
+                prefs: resolved.prefs,
+                freshness: .expiredCache,
+                isPinnedBattery: resolved.isPinned
             )
-            completion(Timeline(entries: [expiredEntry], policy: .after(now.addingTimeInterval(3600))))
+            return Timeline(entries: [expiredEntry], policy: .after(now.addingTimeInterval(3600)))
         }
+    }
+
+    private func resolveTargetSnapshotAndPrefs(for configuration: SelectBatteryWidgetIntent) -> (snapshot: BatterySnapshot?, prefs: VehiclePreferences, care: LiFePO4CareState?, isPinned: Bool) {
+        let basePrefs = VehiclePreferencesStore.load()
+        let selectedId = configuration.targetBattery?.id
+        let isPinned = (selectedId != nil && selectedId != "auto")
+
+        let targetSnap: BatterySnapshot? = {
+            if isPinned, let specific = SharedSnapshotStore.load(for: selectedId) {
+                return specific
+            }
+            return SharedSnapshotStore.load()
+        }()
+
+        if let snap = targetSnap, let profile = BatteryProfileStore.profile(for: snap.deviceId) {
+            return (snap, profile.effectivePreferences(base: basePrefs), profile.careState, isPinned)
+        }
+        return (targetSnap, basePrefs, LiFePO4CareStore.load(), isPinned)
     }
 }
 
-// MARK: - 视觉辅助与渐变圆环
+// MARK: - 3. 视觉辅助与渐变圆环
 enum WidgetVisual {
     static let emerald = Color(red: 0.07, green: 0.72, blue: 0.48)
     static let chargeBlue = Color(red: 0.14, green: 0.58, blue: 0.96)
@@ -223,7 +328,7 @@ struct BYDBatteryWidgetEntryView: View {
 
     var body: some View {
         if let snap = entry.snapshot {
-            let pred = entry.prediction ?? RangePredictionEngine.predict(snapshot: snap, prefs: entry.prefs, care: LiFePO4CareState())
+            let pred = entry.prediction ?? RangePredictionEngine.predict(snapshot: snap, prefs: entry.prefs)
             switch family {
             case .systemSmall:
                 smallView(snap, pred: pred, ride: entry.rideSummary)
@@ -293,13 +398,18 @@ struct BYDBatteryWidgetEntryView: View {
         let dotColor: Color = entry.freshness == .expiredCache ? .red : (entry.isStale ? .orange : .green)
 
         return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 6, height: 6)
                 Text(snap.displayTitle(prefs: entry.prefs))
                     .font(.system(.caption, design: .rounded, weight: .bold))
                     .lineLimit(1)
+                if entry.isPinnedBattery {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 if let outTemp = ride?.outdoorTempC {
                     Text(String(format: "%.0f°", outTemp))
@@ -397,6 +507,11 @@ struct BYDBatteryWidgetEntryView: View {
                     Text(snap.displayTitle(prefs: entry.prefs))
                         .font(.system(.subheadline, design: .rounded, weight: .bold))
                         .lineLimit(1)
+                    if entry.isPinnedBattery {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
                     Text(entry.freshness.badgeText)
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(badgeColor)
@@ -524,7 +639,11 @@ struct BYDBatteryWidget: Widget {
     let kind: String = "BYDBatteryWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: BatteryTimelineProvider()) { entry in
+        AppIntentConfiguration(
+            kind: kind,
+            intent: SelectBatteryWidgetIntent.self,
+            provider: BatteryTimelineProvider()
+        ) { entry in
             BYDBatteryWidgetEntryView(entry: entry)
                 .environment(\.locale, Locale(identifier: "zh-Hans"))
                 .containerBackground(for: .widget) {
@@ -532,7 +651,7 @@ struct BYDBatteryWidget: Widget {
                 }
         }
         .configurationDisplayName("比亚迪智能电池管家")
-        .description("桌面与锁屏查看电量、EWMA 续航预测区间、通勤余电及数据新鲜度。")
+        .description("支持多电池选择（长按编辑可锁定某块电池），展示电量、EWMA 续航区间与新鲜度。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -543,7 +662,7 @@ struct BYDBatteryWidget: Widget {
     }
 }
 
-// MARK: - 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
+// MARK: - 4. 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
 struct BYDChargingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ChargingActivityAttributes.self) { context in

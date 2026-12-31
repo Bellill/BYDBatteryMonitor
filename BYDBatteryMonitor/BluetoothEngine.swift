@@ -3,6 +3,7 @@ import CoreBluetooth
 import Combine
 import ActivityKit
 import UserNotifications
+import WidgetKit
 
 // MARK: - 0. 扫描发现的蓝牙外设条目模型
 struct DiscoveredBLEBattery: Identifiable, Equatable {
@@ -36,7 +37,7 @@ struct DiscoveredBLEBattery: Identifiable, Equatable {
     }
 }
 
-// MARK: - 1. 充电离线推算灵动岛、充满通知与磷酸铁锂养护管家
+// MARK: - 1. 充电离线推算灵动岛、充满通知与分电池铁锂养护管家
 @MainActor
 final class ChargingAndCareManager: ObservableObject {
     static let shared = ChargingAndCareManager()
@@ -60,12 +61,18 @@ final class ChargingAndCareManager: ObservableObject {
     }
 
     init() {
+        reloadCareState(for: SharedSnapshotStore.activeDeviceId)
         refreshNotificationAuthStatus()
         isLiveActivityRunning = !Activity<ChargingActivityAttributes>.activities.isEmpty
     }
 
-    func reloadCareState() {
-        careState = LiFePO4CareStore.load()
+    func reloadCareState(for deviceId: String? = nil) {
+        let targetId = deviceId ?? SharedSnapshotStore.activeDeviceId
+        if let profile = BatteryProfileStore.profile(for: targetId) {
+            careState = profile.careState
+        } else {
+            careState = LiFePO4CareStore.load()
+        }
     }
 
     func refreshNotificationAuthStatus() {
@@ -86,23 +93,21 @@ final class ChargingAndCareManager: ObservableObject {
     }
 
     func handleSnapshot(_ snap: BatterySnapshot) {
-        let prefs = VehiclePreferencesStore.load()
-        careState = LiFePO4CareStore.load()
+        let basePrefs = VehiclePreferencesStore.load()
+        let profile = BatteryProfileStore.ensureProfile(for: snap, defaultPrefs: basePrefs)
+        let effectivePrefs = profile.effectivePreferences(base: basePrefs)
 
-        var careChanged = false
-        if snap.isNearFullCharge {
-            careState.lastFullChargeDate = snap.timestamp
-            careChanged = true
-        }
-        if snap.currentAmps < -1.0, let delta = snap.cellDeltaMV {
-            if delta > (careState.maxRecordedLoadDeltaMV ?? 0) {
-                careState.maxRecordedLoadDeltaMV = delta
-                careChanged = true
+        BatteryProfileStore.updateCareState(for: snap.deviceId) { care in
+            if snap.isNearFullCharge {
+                care.lastFullChargeDate = snap.timestamp
+            }
+            if snap.currentAmps < -1.0, let delta = snap.cellDeltaMV {
+                if delta > (care.maxRecordedLoadDeltaMV ?? 0) {
+                    care.maxRecordedLoadDeltaMV = delta
+                }
             }
         }
-        if careChanged {
-            LiFePO4CareStore.save(careState)
-        }
+        reloadCareState(for: snap.deviceId)
 
         subZeroHazardActive = snap.isSubZeroChargingHazard
         if snap.isSubZeroChargingHazard && Date().timeIntervalSince(lastSubZeroNotifyDate) > 3600 {
@@ -110,13 +115,13 @@ final class ChargingAndCareManager: ObservableObject {
             requestNotificationPermission()
             Self.scheduleNotification(
                 id: subZeroNotifyID,
-                title: "磷酸铁锂低温充电风险提醒",
+                title: "\(profile.displayName) 低温充电风险提醒",
                 body: String(format: "当前电芯温度 %.1f°C 且正在充电，零度附近充电易引起析锂损伤电池寿命，建议移至温暖环境。", snap.cellTempC),
                 afterSeconds: 2
             )
         }
 
-        if snap.currentAmps > 0.30, let newSession = ActiveChargingSession.compute(from: snap, prefs: prefs) {
+        if snap.currentAmps > 0.30, let newSession = ActiveChargingSession.compute(from: snap, prefs: effectivePrefs) {
             nonChargingConfirmCount = 0
             let isFirstDetect = (activeSession == nil)
             activeSession = newSession
@@ -126,7 +131,7 @@ final class ChargingAndCareManager: ObservableObject {
                 requestNotificationPermission()
             }
             syncLiveActivityAndNotifications(with: newSession, forceUpdate: isFirstDetect)
-        } else if activeSession != nil {
+        } else if let existing = activeSession, (existing.deviceId == nil || existing.deviceId == snap.deviceId) {
             nonChargingConfirmCount += 1
             if nonChargingConfirmCount >= 2 {
                 stopChargingSessionManually()
@@ -145,9 +150,10 @@ final class ChargingAndCareManager: ObservableObject {
     func stopChargingSessionManually() {
         nonChargingConfirmCount = 0
         activeSession = nil
+        subZeroHazardActive = false
         ActiveChargingStore.clear()
         UNUserNotificationCenter.current().removePendingNotificationRequests(
-            withIdentifiers: [fullNotifyID, almostFullNotifyID]
+            withIdentifiers: [fullNotifyID, almostFullNotifyID, subZeroNotifyID]
         )
         Task {
             for activity in Activity<ChargingActivityAttributes>.activities {
@@ -157,9 +163,17 @@ final class ChargingAndCareManager: ObservableObject {
         }
     }
 
-    func markFullChargedToday() {
-        careState.lastFullChargeDate = Date()
-        LiFePO4CareStore.save(careState)
+    func markFullChargedToday(for deviceId: String? = nil) {
+        let targetId = deviceId ?? SharedSnapshotStore.activeDeviceId
+        if let id = targetId, !id.isEmpty {
+            BatteryProfileStore.updateCareState(for: id) { care in
+                care.lastFullChargeDate = Date()
+            }
+            reloadCareState(for: id)
+        } else {
+            careState.lastFullChargeDate = Date()
+            LiFePO4CareStore.save(careState)
+        }
     }
 
     private func syncLiveActivityAndNotifications(with session: ActiveChargingSession, forceUpdate: Bool) {
@@ -234,7 +248,7 @@ final class ChargingAndCareManager: ObservableObject {
     }
 }
 
-// MARK: - 2. 亚迪 F403 协议分块读取会话（保持时序与解码算法不变，升级内存快照零磁盘阻塞）
+// MARK: - 2. 亚迪 F403 协议分块读取会话
 nonisolated enum YadiReadBlock: Int, CaseIterable, Sendable {
     case block1 = 0
     case block2 = 1
@@ -315,7 +329,6 @@ final class YadiF403PageSession {
         guard !isDraining, let currentBlock = inFlightBlock else { return }
 
         for byte in data {
-            // 忽略串口透传偶发夹带的回车、换行或空格分隔符，避免误清空已拼装帧头
             if byte == 0x0D || byte == 0x0A || byte == 0x20 {
                 continue
             }
@@ -510,7 +523,7 @@ final class YadiF403PageSession {
     }
 }
 
-// MARK: - 3. 蓝牙多设备扫描、连接防竞争与前后台功耗调度管理器
+// MARK: - 3. 蓝牙多电池档案管理、在线/离线快速切换与沙盒自检管理器
 @MainActor
 final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     static let shared = BYDBatteryBLEManager()
@@ -525,11 +538,23 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
     @Published var latestSnapshot: BatterySnapshot? = SharedSnapshotStore.load()
     @Published var lastLog: String = "准备就绪"
 
+    @Published var savedProfiles: [BatteryDeviceProfile] = BatteryProfileStore.loadAll()
+    @Published var activeProfileId: String? = SharedSnapshotStore.activeDeviceId
+
+    /// 模拟沙盒自检进度与红点消除反馈文案
+    @Published var sandboxSelfTestMessage: String? = nil
+    @Published var isRunningSandboxSelfTest: Bool = false
+
     @Published var discoveredDevices: [DiscoveredBLEBattery] = []
     @Published var isScanningList: Bool = false
     @Published var boundDeviceUUIDString: String?
     @Published var boundDeviceName: String?
     @Published var lastCompatibilityError: String? = nil
+
+    var activeProfile: BatteryDeviceProfile? {
+        let targetId = latestSnapshot?.deviceId ?? activeProfileId ?? boundDeviceUUIDString
+        return savedProfiles.first(where: { $0.deviceId == targetId }) ?? BatteryProfileStore.profile(for: targetId)
+    }
 
     private let savedUUIDKey = "bound_byd_peripheral_uuid"
     private let savedNameKey = "bound_byd_peripheral_name"
@@ -548,6 +573,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
     private var scanTimeoutTask: Task<Void, Never>?
     private var backgroundDisconnectTask: Task<Void, Never>?
+    private var sandboxTestTask: Task<Void, Never>?
 
     private var defaults: UserDefaults {
         UserDefaults(suiteName: SharedSnapshotStore.appGroupID) ?? .standard
@@ -557,6 +583,8 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         super.init()
         boundDeviceUUIDString = defaults.string(forKey: savedUUIDKey)
         boundDeviceName = defaults.string(forKey: savedNameKey) ?? latestSnapshot?.deviceName
+        savedProfiles = BatteryProfileStore.loadAll()
+        activeProfileId = latestSnapshot?.deviceId ?? SharedSnapshotStore.activeDeviceId ?? boundDeviceUUIDString
         setupSessionCallbacks()
         centralManager = CBCentralManager(delegate: self, queue: .main)
     }
@@ -573,9 +601,11 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         pageSession.onSnapshotDecoded = { [weak self] snapshot, isFullPage in
             guard let self = self else { return }
             self.latestSnapshot = snapshot
+            self.activeProfileId = snapshot.deviceId
             self.lastCompatibilityError = nil
             self.lastLog = isFullPage ? "已同步 124B 完整电芯数据" : "已极速同步 60B 核心参数"
-            SharedSnapshotStore.save(snapshot)
+            SharedSnapshotStore.save(snapshot, makeActive: true)
+            self.savedProfiles = BatteryProfileStore.loadAll()
             ChargingAndCareManager.shared.handleSnapshot(snapshot)
             BatteryIntelligenceCenter.shared.processIncomingSnapshot(snapshot, isFullPage: isFullPage)
             if isFullPage {
@@ -587,6 +617,75 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         pageSession.onStatusLog = { [weak self] msg in
             self?.lastLog = msg
         }
+    }
+
+    // MARK: - V1.6 多电池档案切换、编辑与清理接口
+    func reloadProfiles() {
+        savedProfiles = BatteryProfileStore.loadAll()
+        activeProfileId = latestSnapshot?.deviceId ?? SharedSnapshotStore.activeDeviceId
+        ChargingAndCareManager.shared.reloadCareState(for: activeProfileId)
+    }
+
+    func switchViewingProfile(to profile: BatteryDeviceProfile) {
+        let targetId = profile.deviceId
+
+        if isConnected, targetPeripheral?.identifier.uuidString != targetId {
+            disconnect()
+        }
+
+        let switchedSnap = SharedSnapshotStore.switchActiveDevice(to: targetId)
+        latestSnapshot = switchedSnap
+        pageSession.currentMemorySnapshot = switchedSnap
+        activeProfileId = targetId
+        savedProfiles = BatteryProfileStore.loadAll()
+
+        ChargingAndCareManager.shared.reloadCareState(for: targetId)
+        BatteryIntelligenceCenter.shared.refreshActiveAnomalies(for: switchedSnap)
+        BatteryIntelligenceCenter.shared.clearRecentOfflineChargeNotice()
+
+        if UUID(uuidString: targetId) != nil {
+            defaults.set(targetId, forKey: savedUUIDKey)
+            defaults.set(profile.displayName, forKey: savedNameKey)
+            boundDeviceUUIDString = targetId
+            boundDeviceName = profile.displayName
+
+            if centralManager.state == .poweredOn && !isConnected {
+                connectOrScan()
+            } else {
+                connectionStatusText = "已切换至 \(profile.displayName)（缓存）"
+            }
+        } else {
+            connectionStatusText = "查看档案：\(profile.displayName)"
+            lastLog = "已切换至 \(profile.displayName) 独立档案"
+        }
+    }
+
+    func updateBatteryProfile(_ updated: BatteryDeviceProfile) {
+        BatteryProfileStore.updateProfile(updated, reloadWidget: true)
+        savedProfiles = BatteryProfileStore.loadAll()
+        if boundDeviceUUIDString == updated.deviceId {
+            boundDeviceName = updated.displayName
+            defaults.set(updated.displayName, forKey: savedNameKey)
+        }
+        if activeProfileId == updated.deviceId || latestSnapshot?.deviceId == updated.deviceId {
+            ChargingAndCareManager.shared.reloadCareState(for: updated.deviceId)
+        }
+    }
+
+    func deleteBatteryProfile(_ profile: BatteryDeviceProfile) {
+        if boundDeviceUUIDString == profile.deviceId {
+            unbindCurrentBattery()
+        }
+        BatteryProfileStore.deleteProfile(deviceId: profile.deviceId)
+        BatteryIntelligenceCenter.shared.removeAnchor(for: profile.deviceId)
+
+        savedProfiles = BatteryProfileStore.loadAll()
+        latestSnapshot = SharedSnapshotStore.load()
+        pageSession.currentMemorySnapshot = latestSnapshot
+        activeProfileId = latestSnapshot?.deviceId ?? SharedSnapshotStore.activeDeviceId
+        ChargingAndCareManager.shared.reloadCareState(for: activeProfileId)
+        BatteryIntelligenceCenter.shared.refreshActiveAnomalies(for: latestSnapshot)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     // MARK: - 前后台生命周期调度
@@ -639,17 +738,17 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             return
         }
 
+        let displayLabel = BatteryProfileStore.profile(for: uuidStr)?.displayName ?? boundDeviceName ?? String(uuidStr.prefix(8))
+
         if let known = centralManager.retrievePeripherals(withIdentifiers: [uuid]).first {
-            let label = boundDeviceName ?? known.name ?? String(uuidStr.prefix(8))
-            connectionStatusText = "正在重连 \(label)..."
+            connectionStatusText = "正在重连 \(displayLabel)..."
             lastLog = "正在定向握手（若靠近仍连不上，请确认微信后台已划掉电池小程序）"
-            pendingCandidateName = label
+            pendingCandidateName = known.name ?? boundDeviceName ?? displayLabel
             targetPeripheral = known
             known.delegate = self
             hasPendingSystemReconnect = true
             centralManager.connect(known, options: nil)
 
-            // 定向连接 6 秒未响应提示（防无限静默挂起让用户困惑）
             scanTimeoutTask?.cancel()
             scanTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -660,7 +759,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         } else {
             isTargetedReconnectScan = true
             isScanningList = false
-            connectionStatusText = "正在寻找已绑定电池..."
+            connectionStatusText = "正在寻找 \(displayLabel)..."
             lastLog = "请靠近车辆 1~2 米内（确保后台已关闭电池小程序）"
             centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
 
@@ -686,7 +785,6 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         isTargetedReconnectScan = false
         lastCompatibilityError = nil
 
-        // 显式取消未完成的后台挂起重连请求，防止扫描期间旧连接回调并发抢占
         if !isConnected, hasPendingSystemReconnect, let pending = targetPeripheral {
             centralManager.cancelPeripheralConnection(pending)
             hasPendingSystemReconnect = false
@@ -748,6 +846,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         pendingCandidateName = item.name
         pendingCandidateSN = item.batterySN
         pageSession.batterySN = item.batterySN
+        pageSession.currentMemorySnapshot = SharedSnapshotStore.load(for: item.id.uuidString)
         currentRSSI = item.rssi
         hasPendingSystemReconnect = true
 
@@ -762,8 +861,8 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         defaults.removeObject(forKey: savedNameKey)
         boundDeviceUUIDString = nil
         boundDeviceName = nil
-        connectionStatusText = "已解除绑定"
-        lastLog = "点击“搜索电池”可重新选择其他车辆或电池"
+        connectionStatusText = "已解除蓝牙绑定"
+        lastLog = "历史档案仍保留，点击“搜索电池”可绑定新设备"
     }
 
     func manualRefreshNow() {
@@ -797,6 +896,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         ChargingAndCareManager.shared.handleBLEDisconnected()
     }
 
+    // MARK: - 模拟沙盒注入、一键清告警与红点自动自检
     func injectSimulatorSample() {
         injectDebugScenario(.healthyCommute)
     }
@@ -804,12 +904,92 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
     func injectDebugScenario(_ scenario: DebugSampleScenario) {
         let sample = BatteryIntelligenceCenter.buildDebugSnapshot(for: scenario, previous: latestSnapshot)
         latestSnapshot = sample
+        activeProfileId = sample.deviceId
         pageSession.currentMemorySnapshot = sample
-        SharedSnapshotStore.save(sample, forceReloadWidget: true)
+        SharedSnapshotStore.save(sample, makeActive: true, forceReloadWidget: true)
         SharedRideStore.save(.sample, forceReloadWidget: true)
+        savedProfiles = BatteryProfileStore.loadAll()
         ChargingAndCareManager.shared.handleSnapshot(sample)
-        BatteryIntelligenceCenter.shared.processIncomingSnapshot(sample, isFullPage: true)
+        BatteryIntelligenceCenter.shared.processIncomingSnapshot(sample, isFullPage: true, resetDismissedForTest: true)
         lastLog = "已注入测试场景：\(scenario.rawValue)"
+    }
+
+    /// 一键清空所有电池档案上残留的测试故障快照、充电倒计时、桌面通知角标与底部 Tab 红点
+    func resetTestAlertsAndRestoreHealthy() {
+        ChargingAndCareManager.shared.stopChargingSessionManually()
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+        Task {
+            try? await UNUserNotificationCenter.current().setBadgeCount(0)
+        }
+
+        let allSnaps = SharedSnapshotStore.loadAllByDevice()
+        let currentActiveId = latestSnapshot?.deviceId ?? activeProfileId
+
+        for (devId, snap) in allSnaps where !BatteryIntelligenceCenter.evaluateAnomalies(for: snap).isEmpty {
+            let cells = snap.effectiveCellCount
+            let rated = snap.ratedAh > 1.0 ? snap.ratedAh : 24.0
+            let cleanSnap = BatterySnapshot(
+                deviceId: devId,
+                deviceName: snap.deviceName,
+                batterySN: snap.batterySN,
+                socExact: 76.5,
+                socPercent: 77,
+                sohPercent: 100.0,
+                totalVoltage: Double(cells) * 3.323,
+                currentAmps: 0.00,
+                remainingAh: rated * 0.765,
+                ratedAh: rated,
+                cellTempC: 19.0,
+                mosTempC: 19.5,
+                maxCellVoltage: 3.324,
+                minCellVoltage: 3.322,
+                hasHardwareFault: false,
+                cycleCount: snap.cycleCount ?? 14,
+                cellCount: cells,
+                cellVoltages: Array(repeating: 3.323, count: cells),
+                rawFaultHex: nil,
+                timestamp: Date()
+            )
+            let isCurrent = (devId == currentActiveId)
+            SharedSnapshotStore.save(cleanSnap, makeActive: isCurrent, forceReloadWidget: false)
+            if isCurrent {
+                latestSnapshot = cleanSnap
+                pageSession.currentMemorySnapshot = cleanSnap
+            }
+        }
+
+        BatteryIntelligenceCenter.shared.resetAllAnomaliesAndSandboxPollution()
+
+        if let refreshed = SharedSnapshotStore.load() {
+            latestSnapshot = refreshed
+            pageSession.currentMemorySnapshot = refreshed
+        }
+        savedProfiles = BatteryProfileStore.loadAll()
+        ChargingAndCareManager.shared.reloadCareState(for: currentActiveId)
+        WidgetCenter.shared.reloadAllTimelines()
+        lastLog = "已清空全部测试告警并恢复健康状态"
+    }
+
+    /// 沙盒可视化自检：先触发 3 项严重故障点亮底部红点角标，停留 2.2 秒后自动执行完整清除并核验角标归零
+    func runRedDotSandboxSelfTest() {
+        sandboxTestTask?.cancel()
+        isRunningSandboxSelfTest = true
+
+        injectDebugScenario(.cellWeakAndFault)
+        let injectedCount = BatteryIntelligenceCenter.shared.activeAnomalies.count
+        sandboxSelfTestMessage = "第 1/2 步：已注入 \(injectedCount) 项故障（底部「健康与充电」已亮起红色角标 \(injectedCount)），2 秒后自动清除..."
+
+        sandboxTestTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            self.resetTestAlertsAndRestoreHealthy()
+            let remaining = BatteryIntelligenceCenter.shared.activeAnomalies.count
+            self.isRunningSandboxSelfTest = false
+            self.sandboxSelfTestMessage = remaining == 0
+                ? "自检通过：实时异常数 = 0，底部红点角标、首页警告横幅与 383mV 测试压差已全部消除。"
+                : "自检提示：仍有 \(remaining) 项活跃异常未清除。"
+        }
     }
 
     // MARK: - CBCentralManagerDelegate
@@ -844,7 +1024,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             targetPeripheral = peripheral
             peripheral.delegate = self
             hasPendingSystemReconnect = true
-            let label = boundDeviceName ?? peripheral.name ?? "爱车电池"
+            let label = BatteryProfileStore.profile(for: peripheral.identifier.uuidString)?.displayName ?? boundDeviceName ?? peripheral.name ?? "爱车电池"
             connectionStatusText = "正在连接 \(label)..."
             central.connect(peripheral, options: nil)
             return
@@ -862,7 +1042,14 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
         guard !resolvedName.isEmpty || hasUART || sn != nil else { return }
 
-        let displayName = resolvedName.isEmpty ? "未命名 BMS (\(String(peripheral.identifier.uuidString.prefix(6))))" : resolvedName
+        let savedNickname = BatteryProfileStore.profile(for: peripheral.identifier.uuidString)?.displayName
+        let rawTitle = resolvedName.isEmpty ? "未命名 BMS (\(String(peripheral.identifier.uuidString.prefix(6))))" : resolvedName
+        let displayName: String = {
+            if let nick = savedNickname, nick != rawTitle {
+                return "\(nick) (\(rawTitle))"
+            }
+            return rawTitle
+        }()
         let cleanRSSI = (RSSI.intValue == 127 || RSSI.intValue >= 0) ? -95 : RSSI.intValue
 
         let entry = DiscoveredBLEBattery(
@@ -894,10 +1081,16 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
     private func sortDiscoveredDevices() {
         let boundID = boundDeviceUUIDString
+        let savedIDs = Set(savedProfiles.map(\.deviceId))
         discoveredDevices.sort { a, b in
             let aBound = (a.id.uuidString == boundID)
             let bBound = (b.id.uuidString == boundID)
             if aBound != bBound { return aBound }
+
+            let aKnown = savedIDs.contains(a.id.uuidString)
+            let bKnown = savedIDs.contains(b.id.uuidString)
+            if aKnown != bKnown { return aKnown }
+
             if a.isLikelyCompatibleBMS != b.isLikelyCompatibleBMS {
                 return a.isLikelyCompatibleBMS
             }
@@ -931,7 +1124,11 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         isConnected = true
         isPollingStarted = false
         rxCharacteristic = nil
-        let label = pendingCandidateName ?? peripheral.name ?? boundDeviceName ?? "电池"
+        let label = BatteryProfileStore.profile(for: peripheral.identifier.uuidString)?.displayName
+            ?? pendingCandidateName
+            ?? peripheral.name
+            ?? boundDeviceName
+            ?? "电池"
         connectionStatusText = "正在校验 \(label)..."
         peripheral.readRSSI()
         peripheral.discoverServices([Self.serviceUUID])
@@ -1008,12 +1205,23 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             return
         }
 
-        let confirmedName = pendingCandidateName ?? peripheral.name ?? "BYD Battery"
-        defaults.set(peripheral.identifier.uuidString, forKey: savedUUIDKey)
-        defaults.set(confirmedName, forKey: savedNameKey)
-        boundDeviceUUIDString = peripheral.identifier.uuidString
-        boundDeviceName = confirmedName
-        connectionStatusText = "已连接 \(confirmedName)"
+        let devId = peripheral.identifier.uuidString
+        let rawBLE = peripheral.name ?? pendingCandidateName ?? "BYD Battery"
+        let displayTitle = BatteryProfileStore.profile(for: devId)?.displayName ?? rawBLE
+
+        defaults.set(devId, forKey: savedUUIDKey)
+        defaults.set(displayTitle, forKey: savedNameKey)
+        boundDeviceUUIDString = devId
+        boundDeviceName = displayTitle
+        activeProfileId = devId
+        connectionStatusText = "已连接 \(displayTitle)"
+
+        if let existingSnap = SharedSnapshotStore.load(for: devId) {
+            latestSnapshot = existingSnap
+            pageSession.currentMemorySnapshot = existingSnap
+        } else if latestSnapshot?.deviceId != devId {
+            pageSession.currentMemorySnapshot = nil
+        }
 
         peripheral.setNotifyValue(true, for: tx)
     }
@@ -1026,7 +1234,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
         isPollingStarted = true
         pageSession.deviceId = peripheral.identifier.uuidString
-        pageSession.deviceName = pendingCandidateName ?? peripheral.name ?? boundDeviceName ?? "BYD Battery"
+        pageSession.deviceName = peripheral.name ?? pendingCandidateName ?? boundDeviceName ?? "BYD Battery"
         if let sn = pendingCandidateSN {
             pageSession.batterySN = sn
         }

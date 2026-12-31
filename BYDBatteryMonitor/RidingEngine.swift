@@ -4,7 +4,7 @@ import CoreMotion
 import UIKit
 import Combine
 
-// MARK: - 0. 和风天气可选配置（开源版源码保持为空，个人密钥在 App「管家工具」页填入本地保存）
+// MARK: - 0. 和风天气可选配置
 nonisolated enum QWeatherConfig {
     static let apiHost = ""
     static let apiKey = ""
@@ -28,7 +28,7 @@ nonisolated enum QWeatherConfig {
     }
 }
 
-// MARK: - 1. 轨迹点、行程摘要与全量防丢备份模型（向后兼容 V1.2~V1.4 历史文件）
+// MARK: - 1. 轨迹点、行程摘要（含关联电池标识）与全量防丢备份模型
 nonisolated struct TrackPoint: Codable, Equatable, Sendable {
     let lat: Double
     let lon: Double
@@ -69,6 +69,10 @@ nonisolated struct RideSummary: Codable, Identifiable, Equatable, Sendable {
     var peakPowerWatts: Double? = nil
     var minLoadVoltage: Double? = nil
     var maxLoadDeltaMV: Int? = nil
+
+    // V1.6 新增：标记本次骑行关联的电池 ID 与名称（向后兼容旧记录）
+    var batteryDeviceId: String? = nil
+    var batteryDisplayName: String? = nil
 }
 
 nonisolated struct RideRecord: Codable, Identifiable, Equatable, Sendable {
@@ -107,11 +111,14 @@ nonisolated struct FullAppBackupArchive: Codable, Sendable {
     let rideSummaries: [RideSummary]
     let tracksByRideID: [String: [TrackPoint]]
 
-    // V1.5 扩展备份字段（设为 Optional 以保证旧版 V1.3/V1.4 备份包仍可直接导入）
     var anomalyHistory: [AnomalyEvent]? = nil
     var chargingLedger: [ChargingRecord]? = nil
     var healthSamples: [BatteryHealthSample]? = nil
     var latestSnapshot: BatterySnapshot? = nil
+
+    // V1.6 多电池独立档案与分设备快照字典
+    var batteryProfiles: [BatteryDeviceProfile]? = nil
+    var snapshotsByDevice: [String: BatterySnapshot]? = nil
 }
 
 // MARK: - 2. 双源天气响应模型
@@ -140,7 +147,7 @@ nonisolated struct OpenMeteoFallbackResponse: Decodable, Sendable {
     let current: CurrentWeather?
 }
 
-// MARK: - 3. 骑行码表、统一目录迁移、EWMA 能耗学习联动与气象管理器
+// MARK: - 3. 骑行码表、分电池 EWMA 能耗隔离学习与气象管理器
 @MainActor
 final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = RidingManager()
@@ -206,6 +213,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     private var forgotStopNotifiedThisTrip = false
     private var timerTask: Task<Void, Never>?
 
+    private var rideStartDeviceId: String?
     private var rideStartSOC: Double?
     private var rideStartRemainingAh: Double?
     private var latestLiveBMSSnapshot: BatterySnapshot?
@@ -217,6 +225,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     private let indexFileName = "ride_index.json"
     private let legacyRecordsFileName = "ride_history_records.json"
     private let tracksFolderName = "ride_tracks"
+    private let primaryLegacyDeviceKey = "primary_legacy_battery_device_id"
 
     override init() {
         super.init()
@@ -231,9 +240,26 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         setupLocationManager()
     }
 
+    func rideSummaries(for deviceId: String?) -> [RideSummary] {
+        guard let id = deviceId, !id.isEmpty else { return rideSummaries }
+        let legacyOwner = resolvePrimaryLegacyDeviceId()
+        return rideSummaries.filter { item in
+            if let bid = item.batteryDeviceId {
+                return bid == id
+            }
+            return id == legacyOwner
+        }
+    }
+
     func recordLiveBMSSample(_ snap: BatterySnapshot) {
         latestLiveBMSSnapshot = snap
         guard isRecording, !isPaused else { return }
+
+        if rideStartDeviceId == nil {
+            rideStartDeviceId = snap.deviceId
+            rideStartSOC = snap.socExact
+            rideStartRemainingAh = snap.remainingAh
+        }
 
         if snap.powerWatts > tripPeakPowerWatts {
             tripPeakPowerWatts = snap.powerWatts
@@ -283,7 +309,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         }
     }
 
-    // MARK: - 骑行控制（含中途充电污染排除与 EWMA 自动学习）
+    // MARK: - 骑行控制（含中途换电/补电防污染拦截与分电池 EWMA 自动学习）
     func startRide() {
         guard !isRecording else { return }
         requestLocationAndRefreshWeather()
@@ -322,6 +348,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
         latestLiveBMSSnapshot = snap
+        rideStartDeviceId = snap?.deviceId
         rideStartSOC = snap?.socExact
         rideStartRemainingAh = snap?.remainingAh
 
@@ -364,18 +391,30 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         let startTime = rideStartTime ?? effectiveEndTime.addingTimeInterval(-Double(effectiveElapsed))
 
         let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
-        let endSOC = snap?.socExact
+        let endDeviceId = snap?.deviceId
+        let effectiveDeviceId = rideStartDeviceId ?? endDeviceId
 
-        // 若骑行起止期间检测到充电事件，不计算单次净耗电，避免污染 EWMA 能耗模型
-        let hadMidTripCharge = BatteryIntelligenceCenter.shared.lastChargeDetectedAt > startTime
+        // 校验起止是否为同一块电池，且中途未发生充电跳变，防止换电或中途补电污染单块电池的 EWMA 电耗
+        let isSameBattery = (rideStartDeviceId == nil) || (endDeviceId == nil) || (rideStartDeviceId == endDeviceId)
+        let hadMidTripCharge = BatteryIntelligenceCenter.shared.lastChargeDetected(for: effectiveDeviceId) > startTime
+
+        let endSOC: Double? = isSameBattery ? snap?.socExact : nil
         var consumedAh: Double? = nil
-        if !hadMidTripCharge,
+        if isSameBattery,
+           !hadMidTripCharge,
            let startAh = rideStartRemainingAh,
            let endAh = snap?.remainingAh,
            startAh >= endAh {
             let diff = startAh - endAh
             if diff >= 0.01 { consumedAh = diff }
         }
+
+        let displayBatteryName: String? = {
+            if let id = effectiveDeviceId, let p = BatteryProfileStore.profile(for: id) {
+                return p.displayName
+            }
+            return snap?.displayTitle(prefs: prefs)
+        }()
 
         if currentTripKm >= 0.01 || effectiveElapsed >= 15 {
             let rideID = UUID()
@@ -400,7 +439,9 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                 consumedAh: consumedAh,
                 peakPowerWatts: tripPeakPowerWatts > 0 ? tripPeakPowerWatts : nil,
                 minLoadVoltage: tripMinLoadVoltage,
-                maxLoadDeltaMV: tripMaxLoadDeltaMV
+                maxLoadDeltaMV: tripMaxLoadDeltaMV,
+                batteryDeviceId: effectiveDeviceId,
+                batteryDisplayName: displayBatteryName
             )
 
             saveTrackPoints(activeTrackPoints, for: rideID)
@@ -436,6 +477,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         stationarySeconds = 0
         currentSpeedKmh = 0.0
         currentTripKm = 0.0
+        rideStartDeviceId = nil
         activeTrackPoints.removeAll()
         timerTask?.cancel()
         timerTask = nil
@@ -463,18 +505,74 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         rebuildEWMAFromRideHistory()
     }
 
-    /// 按时间正序回放全部有效带电行程，使用指数加权移动平均 (EWMA, alpha=0.32) 更新真实能耗基准
-    func rebuildEWMAFromRideHistory() {
-        let nominalV = (BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load())?.nominalPlatformVoltage ?? 48.0
-        let chronological = rideSummaries.sorted { $0.startTime < $1.startTime }
+    private func resolvePrimaryLegacyDeviceId() -> String? {
+        let defaults = UserDefaults(suiteName: SharedSnapshotStore.appGroupID) ?? .standard
+        if let saved = defaults.string(forKey: primaryLegacyDeviceKey), !saved.isEmpty {
+            return saved
+        }
+        let allProfiles = BatteryProfileStore.loadAll()
+        if let earliest = allProfiles.min(by: { $0.lastConnectedAt < $1.lastConnectedAt }) {
+            defaults.set(earliest.deviceId, forKey: primaryLegacyDeviceKey)
+            return earliest.deviceId
+        }
+        return nil
+    }
 
+    /// 按每块电池各自的关联行程独立回放训练 EWMA 实测电耗，避免主备电池容量或车型不同造成能耗串味
+    func rebuildEWMAFromRideHistory() {
+        let profiles = BatteryProfileStore.loadAll()
+        let chronological = rideSummaries.sorted { $0.startTime < $1.startTime }
         let alpha = 0.32
+
+        if profiles.isEmpty {
+            let nominalV = (BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load())?.nominalPlatformVoltage ?? 48.0
+            let computed = Self.computeEWMAMetrics(from: chronological, nominalVoltage: nominalV, alpha: alpha)
+            var care = LiFePO4CareStore.load()
+            care.ewmaAhPerKm = computed.ewmaAh
+            care.ewmaWhPerKm = computed.ewmaWh
+            care.learnedAhPerKm = computed.avgAh
+            care.learnedSampleKm = computed.totalKm
+            care.learnedTripCount = computed.count
+            LiFePO4CareStore.save(care)
+            ChargingAndCareManager.shared.reloadCareState()
+            return
+        }
+
+        let legacyOwnerId = resolvePrimaryLegacyDeviceId()
+        let activeId = SharedSnapshotStore.activeDeviceId
+
+        for profile in profiles {
+            let matchingRides = chronological.filter { item in
+                if let bid = item.batteryDeviceId, !bid.isEmpty {
+                    return bid == profile.deviceId
+                }
+                return profile.deviceId == legacyOwnerId
+            }
+
+            let nominalV = Double(max(4, profile.cellCount)) * 3.2
+            let computed = Self.computeEWMAMetrics(from: matchingRides, nominalVoltage: nominalV, alpha: alpha)
+
+            BatteryProfileStore.updateCareState(for: profile.deviceId) { care in
+                care.ewmaAhPerKm = computed.ewmaAh
+                care.ewmaWhPerKm = computed.ewmaWh
+                care.learnedAhPerKm = computed.avgAh
+                care.learnedSampleKm = computed.totalKm
+                care.learnedTripCount = computed.count
+            }
+        }
+
+        ChargingAndCareManager.shared.reloadCareState(for: activeId)
+    }
+
+    private static func computeEWMAMetrics(from rides: [RideSummary],
+                                           nominalVoltage: Double,
+                                           alpha: Double) -> (ewmaAh: Double?, ewmaWh: Double?, avgAh: Double?, totalKm: Double, count: Int) {
         var ewmaAh: Double? = nil
         var totalKm: Double = 0.0
         var totalAh: Double = 0.0
         var validCount: Int = 0
 
-        for item in chronological {
+        for item in rides {
             guard item.distanceKm >= 1.0, let ah = item.consumedAh, ah >= 0.10 else { continue }
             let rate = ah / item.distanceKm
             guard (0.12...0.85).contains(rate) else { continue }
@@ -489,22 +587,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             validCount += 1
         }
 
-        var care = LiFePO4CareStore.load()
         if let finalEWMA = ewmaAh, totalKm >= 1.0 {
-            care.ewmaAhPerKm = finalEWMA
-            care.ewmaWhPerKm = finalEWMA * nominalV
-            care.learnedAhPerKm = totalAh / totalKm
-            care.learnedSampleKm = totalKm
-            care.learnedTripCount = validCount
-        } else {
-            care.ewmaAhPerKm = nil
-            care.ewmaWhPerKm = nil
-            care.learnedAhPerKm = nil
-            care.learnedSampleKm = 0.0
-            care.learnedTripCount = 0
+            return (finalEWMA, finalEWMA * nominalVoltage, totalAh / totalKm, totalKm, validCount)
         }
-        LiFePO4CareStore.save(care)
-        ChargingAndCareManager.shared.reloadCareState()
+        return (nil, nil, nil, 0.0, 0)
     }
 
     // MARK: - 气压计高精爬升检测
@@ -885,7 +971,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         }
     }
 
-    // MARK: - 统一 AppData 存储目录与 V1.2~V1.4 旧沙盒目录自动搬迁
+    // MARK: - 统一 AppData 存储目录与旧版迁移
     private func legacyDocsDirectory() -> URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
     }
@@ -898,7 +984,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         storageRootDirectory()?.appendingPathComponent(name)
     }
 
-    /// 首次升级 V1.5 时，将原本存在私有 Documents 下的行程索引、累计底表和轨迹文件夹无损搬迁至统一 AppData 目录
     private func migrateLegacyDocumentsToUnifiedAppDataIfNeeded() {
         let fm = FileManager.default
         guard let legacyDir = legacyDocsDirectory(),
@@ -958,7 +1043,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
            let pts = try? JSONDecoder().decode([TrackPoint].self, from: data) {
             return pts
         }
-        // 兜底检查旧目录
         if let fallbackURL = legacyDocsDirectory()?.appendingPathComponent(tracksFolderName).appendingPathComponent("\(id.uuidString).json"),
            let data = try? Data(contentsOf: fallbackURL),
            let pts = try? JSONDecoder().decode([TrackPoint].self, from: data) {
@@ -1042,7 +1126,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         SharedRideStore.save(summary, forceReloadWidget: forceReload)
     }
 
-    // MARK: - GPX 导出与 V1.5 全量备份（含充电账本、异常档案与健康采样）
+    // MARK: - GPX 导出与 V1.6 全量备份（涵盖多电池独立档案、分设备快照、充电账本、异常与健康库）
     func exportGPXFile(for summary: RideSummary) -> URL? {
         let pts = loadTrackPoints(for: summary.id)
         guard !pts.isEmpty else { return nil }
@@ -1089,7 +1173,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         let intel = BatteryIntelligenceCenter.shared
         let archive = FullAppBackupArchive(
-            schemaVersion: 15,
+            schemaVersion: 16,
             exportedAt: Date(),
             preferences: VehiclePreferencesStore.load(),
             lifetimeStats: lifetimeStats,
@@ -1099,7 +1183,9 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             anomalyHistory: intel.anomalyHistory,
             chargingLedger: intel.chargingLedger,
             healthSamples: intel.healthSamples,
-            latestSnapshot: BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
+            latestSnapshot: BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load(),
+            batteryProfiles: BatteryProfileStore.loadAll(),
+            snapshotsByDevice: SharedSnapshotStore.loadAllByDevice()
         )
 
         let encoder = JSONEncoder()
@@ -1108,7 +1194,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd_HHmm"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("BYDBatteryBackup_v15_\(df.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("BYDBatteryBackup_v16_\(df.string(from: Date())).json")
         do {
             try data.write(to: url, options: .atomic)
             return url
@@ -1129,8 +1215,13 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         VehiclePreferencesStore.save(archive.preferences)
         LiFePO4CareStore.save(archive.careState)
 
+        SharedSnapshotStore.mergeImportedSnapshots(archive.snapshotsByDevice)
+        if let profiles = archive.batteryProfiles {
+            BatteryProfileStore.mergeImported(profiles)
+        }
+
         if SharedSnapshotStore.load() == nil, let snap = archive.latestSnapshot {
-            SharedSnapshotStore.save(snap, forceReloadWidget: false)
+            SharedSnapshotStore.save(snap, makeActive: true, forceReloadWidget: false)
             BYDBatteryBLEManager.shared.latestSnapshot = snap
         }
 
@@ -1166,6 +1257,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         }
         saveLifetimeStats()
         rebuildEWMAFromRideHistory()
+        BYDBatteryBLEManager.shared.reloadProfiles()
         syncWidgetSummary(forceReload: true)
         return addedCount
     }
