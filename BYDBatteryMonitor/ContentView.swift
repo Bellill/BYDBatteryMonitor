@@ -28,7 +28,7 @@ enum ConsumerTheme {
         if snap.currentAmps > 0.25 {
             return LinearGradient(colors: [chargeStart, chargeEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
-        if (snap.socExact ?? 0) <= prefs.lowBatteryWarningPercent {
+        if (snap.validSOCExact ?? 100.0) <= prefs.lowBatteryWarningPercent {
             return LinearGradient(colors: [warnStart, warnEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
         return LinearGradient(colors: [emeraldStart, emeraldEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -38,7 +38,7 @@ enum ConsumerTheme {
         guard let snap = snap else { return emeraldStart }
         if snap.hasHardwareFault || snap.isSubZeroChargingHazard { return faultStart }
         if snap.currentAmps > 0.25 { return chargeStart }
-        if (snap.socExact ?? 0) <= prefs.lowBatteryWarningPercent { return warnStart }
+        if (snap.validSOCExact ?? 100.0) <= prefs.lowBatteryWarningPercent { return warnStart }
         return emeraldStart
     }
 

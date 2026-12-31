@@ -10,6 +10,10 @@ private nonisolated final class DiskSyncedMemoryCache<T: Sendable>: @unchecked S
 
     func read(from url: URL?, decode: (Data) -> T?) -> T? {
         guard let url = url else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            clear()
+            return nil
+        }
         let fileModDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
 
         lock.lock()
@@ -40,6 +44,13 @@ private nonisolated final class DiskSyncedMemoryCache<T: Sendable>: @unchecked S
         lock.lock()
         cachedValue = value
         lastModifiedDate = modDate
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        cachedValue = nil
+        lastModifiedDate = nil
         lock.unlock()
     }
 
@@ -216,7 +227,7 @@ nonisolated struct LiFePO4CareState: Codable, Equatable, Sendable {
 
     func learnedFullRangeKm(ratedAh: Double) -> Int? {
         guard let rate = (ewmaAhPerKm ?? learnedAhPerKm), rate > 0.05 else { return nil }
-        let ah = ratedAh > 1.0 ? ratedAh : 24.0
+        let ah = (ratedAh > 1.0 && ratedAh <= 1000.0) ? ratedAh : 24.0
         return max(15, min(200, Int((ah / rate).rounded())))
     }
 }
@@ -258,6 +269,10 @@ nonisolated struct BatteryDeviceProfile: Codable, Identifiable, Equatable, Senda
     var careState: LiFePO4CareState
     var lastConnectedAt: Date
 
+    var validRatedAh: Double? {
+        (ratedAh > 1.0 && ratedAh <= 1000.0 && !ratedAh.isNaN) ? ratedAh : nil
+    }
+
     var displayName: String {
         let trimmed = customNickname.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? bleRawName : trimmed
@@ -270,7 +285,6 @@ nonisolated struct BatteryDeviceProfile: Codable, Identifiable, Equatable, Senda
         return String(deviceId.prefix(8))
     }
 
-    /// 将单块电池专属的昵称、满电基准续航与通勤距离叠加到全局通用偏好上
     func effectivePreferences(base: VehiclePreferences) -> VehiclePreferences {
         var copy = base
         copy.vehicleNickname = displayName
@@ -295,7 +309,6 @@ nonisolated enum BatteryProfileStore {
             return list.sorted { $0.lastConnectedAt > $1.lastConnectedAt }
         }
 
-        // V1.5 -> V1.6 首次升级自动无损迁移：若尚无多电池档案文件但存在旧快照，自动生成首块电池档案
         if let legacySnap = SharedSnapshotStore.loadLatestRaw() {
             let prefs = VehiclePreferencesStore.load()
             let legacyCare = LiFePO4CareStore.load()
@@ -304,7 +317,7 @@ nonisolated enum BatteryProfileStore {
                 bleRawName: legacySnap.deviceName,
                 customNickname: prefs.vehicleNickname,
                 batterySN: legacySnap.batterySN,
-                ratedAh: legacySnap.ratedAh > 1.0 ? legacySnap.ratedAh : 24.0,
+                ratedAh: legacySnap.validRatedAh ?? 24.0,
                 cellCount: legacySnap.effectiveCellCount,
                 fullChargeRangeKm: prefs.fullChargeRangeKm,
                 dailyCommuteRoundTripKm: prefs.dailyCommuteRoundTripKm,
@@ -333,7 +346,6 @@ nonisolated enum BatteryProfileStore {
         return loadAll().first { $0.deviceId == deviceId }
     }
 
-    /// 收到电池快照时自动注册或增量刷新对应电池档案（新电池建立全新隔离的 LiFePO4CareState）
     @discardableResult
     static func ensureProfile(for snapshot: BatterySnapshot,
                               defaultPrefs: VehiclePreferences = VehiclePreferencesStore.load()) -> BatteryDeviceProfile {
@@ -343,13 +355,12 @@ nonisolated enum BatteryProfileStore {
             let prevCopy = item
             if !snapshot.deviceName.isEmpty { item.bleRawName = snapshot.deviceName }
             if let sn = snapshot.batterySN, !sn.isEmpty { item.batterySN = sn }
-            if snapshot.ratedAh > 1.0 { item.ratedAh = snapshot.ratedAh }
+            if let validAh = snapshot.validRatedAh { item.ratedAh = validAh }
             item.cellCount = snapshot.effectiveCellCount
             if snapshot.timestamp > item.lastConnectedAt {
                 item.lastConnectedAt = snapshot.timestamp
             }
             all[idx] = item
-            // 仅在设备元数据实质变化或距上次保存超过 60 秒时落盘，避免 3 秒轮询频繁写档案表
             if prevCopy.bleRawName != item.bleRawName
                 || prevCopy.batterySN != item.batterySN
                 || prevCopy.ratedAh != item.ratedAh
@@ -368,7 +379,7 @@ nonisolated enum BatteryProfileStore {
                 bleRawName: snapshot.deviceName,
                 customNickname: initialNickname,
                 batterySN: snapshot.batterySN,
-                ratedAh: snapshot.ratedAh > 1.0 ? snapshot.ratedAh : 24.0,
+                ratedAh: snapshot.validRatedAh ?? 24.0,
                 cellCount: snapshot.effectiveCellCount,
                 fullChargeRangeKm: defaultPrefs.fullChargeRangeKm,
                 dailyCommuteRoundTripKm: defaultPrefs.dailyCommuteRoundTripKm,
@@ -390,7 +401,6 @@ nonisolated enum BatteryProfileStore {
         }
         saveAll(all, reloadWidget: reloadWidget)
 
-        // 若修改的是当前激活电池，同步回写兼容层偏好与养护文件
         if updated.deviceId == SharedSnapshotStore.activeDeviceId {
             var globalPrefs = VehiclePreferencesStore.load()
             globalPrefs.vehicleNickname = updated.displayName
@@ -423,8 +433,8 @@ nonisolated enum BatteryProfileStore {
     static func deleteProfile(deviceId: String) {
         var all = loadAll()
         all.removeAll { $0.deviceId == deviceId }
-        saveAll(all, reloadWidget: true)
         SharedSnapshotStore.removeSnapshot(for: deviceId)
+        saveAll(all, reloadWidget: true)
     }
 
     static func mergeImported(_ imported: [BatteryDeviceProfile]) {
@@ -438,7 +448,7 @@ nonisolated enum BatteryProfileStore {
     }
 }
 
-// MARK: - 4. EWMA 智能续航预测模型与计算引擎（自动匹配单块电池专属档案）
+// MARK: - 4. EWMA 智能续航预测模型与计算引擎（含除零与负值边界保护）
 nonisolated enum RangeConfidenceLevel: String, Codable, Equatable, Sendable {
     case high = "高"
     case medium = "中"
@@ -468,17 +478,17 @@ nonisolated enum RangePredictionEngine {
                         prefs: VehiclePreferences = VehiclePreferencesStore.load(),
                         care: LiFePO4CareState? = nil,
                         referenceAvgSpeedKmh: Double = 22.0) -> RangePredictionResult {
-        // 自动检索该电池的独立档案，叠加其专属满电续航基准、通勤距离与隔离的 EWMA 能耗状态
         let profile = BatteryProfileStore.profile(for: snapshot.deviceId)
         let activePrefs = profile?.effectivePreferences(base: prefs) ?? prefs
         let activeCare = care ?? profile?.careState ?? LiFePO4CareStore.load()
 
-        let effectiveRatedAh = snapshot.ratedAh > 1.0 ? snapshot.ratedAh : (profile?.ratedAh ?? 24.0)
+        // 严格保证额定容量恒大于 1.0 Ah，消除 snapshot 与 profile 同时为 0 时的除零 Inf/NaN 风险
+        let effectiveRatedAh = snapshot.validRatedAh ?? profile?.validRatedAh ?? 24.0
+        let safeRemainingAh = max(0.0, snapshot.remainingAh.isNaN ? 0.0 : snapshot.remainingAh)
         let nominalV = snapshot.nominalPlatformVoltage
         let manualFullKm = max(activePrefs.fullChargeRangeKm, 15.0)
         let manualAhPerKm = effectiveRatedAh / manualFullKm
 
-        // 1) 融合该电池基准续航与独立 EWMA 实测能耗
         var activeAhPerKm = manualAhPerKm
         var usingLearned = false
         if activePrefs.useAutoLearnedRange,
@@ -491,9 +501,8 @@ nonisolated enum RangePredictionEngine {
         }
         let activeWhPerKm = activeAhPerKm * nominalV
 
-        // 2) 磷酸铁锂连续电芯温度折算曲线
         var tempFactor = 1.0
-        if activePrefs.winterTempCompensation {
+        if activePrefs.winterTempCompensation, !snapshot.cellTempC.isNaN {
             let t = snapshot.cellTempC
             if t >= 20.0 {
                 tempFactor = 1.0
@@ -504,7 +513,6 @@ nonisolated enum RangePredictionEngine {
             }
         }
 
-        // 3) 评估可信度等级
         let uncalibratedDays = activeCare.daysSinceFullCharge()
         let confidence: RangeConfidenceLevel
         let reason: String
@@ -523,8 +531,7 @@ nonisolated enum RangePredictionEngine {
             reason = "按本电池预设满电 \(Int(manualFullKm))km 估算，带电骑行后自动学习"
         }
 
-        // 4) 三场景续航与区间
-        let rawExpectedKm = max(0.0, (snapshot.remainingAh / max(activeAhPerKm, 0.05)) * tempFactor)
+        let rawExpectedKm = max(0.0, (safeRemainingAh / max(activeAhPerKm, 0.05)) * tempFactor)
         let lowSpread: Double = (confidence == .high) ? 0.88 : (confidence == .medium ? 0.84 : 0.79)
         let highSpread: Double = (confidence == .high) ? 1.12 : (confidence == .medium ? 1.14 : 1.17)
 
@@ -532,11 +539,9 @@ nonisolated enum RangePredictionEngine {
         let conservativeKm = max(0, Int((rawExpectedKm * lowSpread).rounded()))
         let ecoKm = max(expectedKm, Int((rawExpectedKm * highSpread).rounded()))
 
-        // 5) 预计可骑行时长
         let clampedSpeed = min(max(referenceAvgSpeedKmh > 5.0 ? referenceAvgSpeedKmh : 22.0, 14.0), 35.0)
         let rideMinutes = max(0, Int(((rawExpectedKm / clampedSpeed) * 60.0).rounded()))
 
-        // 6) 日常通勤往返余电评估
         let commuteKm = max(0.0, activePrefs.dailyCommuteRoundTripKm)
         var afterCommuteSOC: Double? = nil
         var sufficient = true
@@ -545,7 +550,7 @@ nonisolated enum RangePredictionEngine {
         if commuteKm >= 1.0 {
             let neededAh = (commuteKm * activeAhPerKm) / max(tempFactor, 0.5)
             let neededSOC = (neededAh / effectiveRatedAh) * 100.0
-            let currentSOC = snapshot.socExact ?? ((snapshot.remainingAh / effectiveRatedAh) * 100.0)
+            let currentSOC = snapshot.validSOCExact ?? min(100.0, (safeRemainingAh / effectiveRatedAh) * 100.0)
             let remainSOC = currentSOC - neededSOC
             afterCommuteSOC = max(-99.0, min(100.0, remainSOC))
 
@@ -642,9 +647,10 @@ nonisolated struct ActiveChargingSession: Codable, Equatable, Sendable {
 
     static func compute(from snap: BatterySnapshot, prefs: VehiclePreferences) -> ActiveChargingSession? {
         guard snap.currentAmps > 0.25 else { return nil }
-        let rated = snap.ratedAh > 1.0 ? snap.ratedAh : 24.0
-        let soc = snap.socExact ?? min(100.0, (snap.remainingAh / rated) * 100.0)
-        let deficitAh = max(0.0, rated - snap.remainingAh)
+        let rated = snap.effectiveRatedAh
+        let safeRem = max(0.0, snap.remainingAh)
+        let soc = snap.validSOCExact ?? min(100.0, (safeRem / rated) * 100.0)
+        let deficitAh = max(0.0, rated - safeRem)
 
         let ccHours = deficitAh / max(snap.currentAmps, 0.35)
         let tailScale = soc >= 90.0 ? max(0.15, (100.0 - soc) / 10.0) : 1.0
@@ -657,7 +663,7 @@ nonisolated struct ActiveChargingSession: Codable, Equatable, Sendable {
             vehicleName: snap.displayTitle(prefs: prefs),
             ratedAh: rated,
             anchorSOC: soc,
-            anchorRemainingAh: snap.remainingAh,
+            anchorRemainingAh: safeRem,
             anchorDate: now,
             estimatedFullDate: now.addingTimeInterval(totalSeconds),
             chargingAmps: snap.currentAmps,
@@ -763,11 +769,31 @@ nonisolated struct BatterySnapshot: Codable, Equatable, Sendable {
 
     let timestamp: Date
 
-    var powerWatts: Double { abs(totalVoltage * currentAmps) }
+    /// 校验在 0~100% 物理合法区间内的 SOC，拒绝越界脏数据被展示为真实百分比
+    var validSOCExact: Double? {
+        guard let s = socExact, !s.isNaN, (0.0...100.0).contains(s) else { return nil }
+        return s
+    }
+
+    /// 校验有效额定容量（>1Ah 且 <=1000Ah），过滤 0 或溢出值
+    var validRatedAh: Double? {
+        guard !ratedAh.isNaN, ratedAh > 1.0, ratedAh <= 1000.0 else { return nil }
+        return ratedAh
+    }
+
+    /// 融合快照与档案的安全额定容量（恒 > 1.0 Ah）
+    var effectiveRatedAh: Double {
+        validRatedAh ?? BatteryProfileStore.profile(for: deviceId)?.validRatedAh ?? 24.0
+    }
+
+    var powerWatts: Double {
+        guard totalVoltage > 0, !totalVoltage.isNaN, !currentAmps.isNaN else { return 0.0 }
+        return abs(totalVoltage * currentAmps)
+    }
 
     var effectiveCellCount: Int {
-        if let c = cellCount, c >= 4 { return c }
-        if let list = cellVoltages, list.count >= 4 { return list.count }
+        if let c = cellCount, (4...24).contains(c) { return c }
+        if let list = cellVoltages, (4...24).contains(list.count) { return list.count }
         return 15
     }
 
@@ -776,29 +802,39 @@ nonisolated struct BatterySnapshot: Codable, Equatable, Sendable {
     }
 
     var remainingEnergyWh: Double {
-        remainingAh * nominalPlatformVoltage
+        max(0.0, remainingAh.isNaN ? 0.0 : remainingAh) * nominalPlatformVoltage
     }
 
     var ratedEnergyWh: Double {
-        (ratedAh > 1.0 ? ratedAh : 24.0) * nominalPlatformVoltage
+        effectiveRatedAh * nominalPlatformVoltage
     }
 
     var currentCRate: Double {
-        let rated = ratedAh > 1.0 ? ratedAh : 24.0
-        return abs(currentAmps) / rated
+        guard !currentAmps.isNaN else { return 0.0 }
+        return abs(currentAmps) / effectiveRatedAh
     }
 
     var isSubZeroChargingHazard: Bool {
-        currentAmps > 0.25 && cellTempC <= 1.0
+        currentAmps > 0.25 && cellTempC <= 1.0 && cellTempC >= -55.0
     }
 
     var isNearFullCharge: Bool {
-        (socExact ?? 0) >= 98.0 || (maxCellVoltage ?? 0) >= 3.55
+        (validSOCExact ?? 0) >= 98.0 || (maxCellVoltage ?? 0) >= 3.55
     }
 
+    /// 安全单体压差（mV）：拒绝 max < min 反转寄存器产生负压差，必要时由有效单串数组回填计算
     var cellDeltaMV: Int? {
-        guard let maxV = maxCellVoltage, let minV = minCellVoltage else { return nil }
-        return Int(((maxV - minV) * 1000.0).rounded())
+        if let maxV = maxCellVoltage, let minV = minCellVoltage,
+           (0.5...5.5).contains(maxV), (0.5...5.5).contains(minV), maxV >= minV {
+            return Int(((maxV - minV) * 1000.0).rounded())
+        }
+        if let validCells = cellVoltages?.compactMap({ $0 }).filter({ (0.5...5.5).contains($0) }),
+           validCells.count >= 2,
+           let maxV = validCells.max(),
+           let minV = validCells.min() {
+            return Int(((maxV - minV) * 1000.0).rounded())
+        }
+        return nil
     }
 
     var chargeStateText: String {
@@ -822,7 +858,6 @@ nonisolated struct BatterySnapshot: Codable, Equatable, Sendable {
         return .expiredCache
     }
 
-    /// 优先展示该电池在多电池档案中的独立自定义名称
     func displayTitle(prefs: VehiclePreferences) -> String {
         if let profile = BatteryProfileStore.profile(for: deviceId) {
             return profile.displayName
@@ -833,7 +868,7 @@ nonisolated struct BatterySnapshot: Codable, Equatable, Sendable {
 
     func estimatedRangeKm(ahPerKm: Double = 0.32) -> Int {
         guard ahPerKm > 0 else { return 0 }
-        return Int((remainingAh / ahPerKm).rounded())
+        return Int((max(0.0, remainingAh) / ahPerKm).rounded())
     }
 
     func smartEstimatedRangeKm(prefs: VehiclePreferences) -> Int {
@@ -899,7 +934,7 @@ nonisolated struct RideWidgetSummary: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - 8. 实车校准解码器（保留原 F403 偏移量与原始故障字节提取）
+// MARK: - 8. 实车校准解码器（严格保留 F403 寄存器偏移，加固断路极值与越界过滤）
 nonisolated enum YadiCalibratedDecoder {
     static func decode(bytes: [UInt8],
                        deviceId: String,
@@ -908,19 +943,35 @@ nonisolated enum YadiCalibratedDecoder {
                        previousSnapshot: BatterySnapshot? = nil) -> BatterySnapshot? {
         guard bytes.count == 60 || bytes.count == 124 else { return nil }
 
+        // 1. 总压 (offset 20, U16LE, 0.01V): 合法区间 0.01V ~ 200.00V，拒绝 0V 与 0xFFFF
         let rawTotalV = readU16LE(bytes, 20)
         guard (1...20000).contains(rawTotalV) else { return nil }
         let totalVoltage = Double(rawTotalV) / 100.0
 
-        let currentAmps = Double(readI16LE(bytes, 24)) / 100.0
-        let cellTempC = Double(readI16LE(bytes, 28)) / 10.0
-        let mosTempC = Double(readI16LE(bytes, 32)) / 10.0
+        // 2. 电流 (offset 24, I16LE, 0.01A): 转换为 Int 再取绝对值避免 abs(Int16.min) 溢出，拦截 0x8000/0x7FFF (>300A) 故障极值
+        let rawCurrent = Int(readI16LE(bytes, 24))
+        guard abs(rawCurrent) <= 30000 else { return nil }
+        let currentAmps = Double(rawCurrent) / 100.0
 
+        // 3. 电芯与 MOS 温度 (offset 28 / 32, I16LE, 0.1°C): 拦截 NTC 断路/短路极值 (-3276.8°C / +3276.7°C)
+        let rawCellTemp = Int(readI16LE(bytes, 28))
+        let rawMosTemp  = Int(readI16LE(bytes, 32))
+        guard (-550...1500).contains(rawCellTemp),
+              (-550...1750).contains(rawMosTemp) else { return nil }
+        let cellTempC = Double(rawCellTemp) / 10.0
+        let mosTempC  = Double(rawMosTemp) / 10.0
+
+        // 4. 极值单串电压 (offset 34 / 36, U16LE, 0.001V): 过滤非锂电物理范围及 max < min 寄存器反转
         let rawMaxCell = readU16LE(bytes, 34)
         let rawMinCell = readU16LE(bytes, 36)
-        let maxCellV = (1...6000).contains(rawMaxCell) ? Double(rawMaxCell) / 1000.0 : nil
-        let minCellV = (1...6000).contains(rawMinCell) ? Double(rawMinCell) / 1000.0 : nil
+        var maxCellV = (500...5500).contains(rawMaxCell) ? Double(rawMaxCell) / 1000.0 : nil
+        var minCellV = (500...5500).contains(rawMinCell) ? Double(rawMinCell) / 1000.0 : nil
+        if let maxV = maxCellV, let minV = minCellV, maxV < minV {
+            maxCellV = nil
+            minCellV = nil
+        }
 
+        // 5. SOC 与 SOH (offset 48 / 50, U16LE, 0.1%): 超出 100.0% 置 nil
         let rawSOC = readU16LE(bytes, 48)
         let socExact: Double? = rawSOC <= 1000 ? Double(rawSOC) / 10.0 : nil
         let socPercent = socExact.map { Int($0.rounded()) }
@@ -928,14 +979,22 @@ nonisolated enum YadiCalibratedDecoder {
         let rawSOH = readU16LE(bytes, 50)
         let sohPercent: Double? = (1...1000).contains(rawSOH) ? Double(rawSOH) / 10.0 : nil
 
-        let remainingAh = Double(readU32LE(bytes, 52)) / 1000.0
-        let ratedAh = Double(readU32LE(bytes, 56)) / 1000.0
+        // 6. 剩余容量与额定容量 (offset 52 / 56, U32LE, 0.001Ah): 拦截 0xFFFFFFFF 溢出与超额定 130% 乱码包
+        let rawRemainingmAh = readU32LE(bytes, 52)
+        let rawRatedmAh     = readU32LE(bytes, 56)
+        guard rawRemainingmAh <= 1_000_000, rawRatedmAh <= 1_000_000 else { return nil }
+        if rawRatedmAh >= 1000 && rawRemainingmAh > (rawRatedmAh * 13 / 10) {
+            return nil
+        }
+        let remainingAh = Double(rawRemainingmAh) / 1000.0
+        let ratedAh     = Double(rawRatedmAh) / 1000.0
 
+        // 7. 硬件故障状态位 (offset 4..<12)
         let faultBytes = Array(bytes[4..<12])
         let hasFault = faultBytes.contains { $0 != 0 }
         let rawFaultHex: String? = hasFault ? faultBytes.map { String(format: "%02X", $0) }.joined() : nil
 
-        // 防止切换新电池时误继承上一块电池的电芯数组或循环次数
+        // 8. 跨电池快照严格隔离 + 124B 整页电芯与循环次数解码
         let sameDevicePrev = (previousSnapshot?.deviceId == deviceId) ? previousSnapshot : nil
         var cycleCount = sameDevicePrev?.cycleCount
         var cellCount = sameDevicePrev?.cellCount
@@ -945,15 +1004,23 @@ nonisolated enum YadiCalibratedDecoder {
             let count = Int(bytes[63])
             guard (1...24).contains(count), 68 + 2 * count <= bytes.count else { return nil }
             cellCount = count
-            cycleCount = Int(readU16LE(bytes, 60))
+
+            let rawCycles = readU16LE(bytes, 60)
+            cycleCount = (rawCycles < 50000) ? Int(rawCycles) : nil
 
             var cells: [Double?] = []
             cells.reserveCapacity(count)
             for i in 0..<count {
                 let rawMV = readU16LE(bytes, 68 + 2 * i)
-                cells.append((1...6000).contains(rawMV) ? Double(rawMV) / 1000.0 : nil)
+                cells.append((500...5500).contains(rawMV) ? Double(rawMV) / 1000.0 : nil)
             }
             cellVoltages = cells
+
+            let validCellValues = cells.compactMap { $0 }
+            if (maxCellV == nil || minCellV == nil), validCellValues.count >= 2 {
+                maxCellV = validCellValues.max()
+                minCellV = validCellValues.min()
+            }
         }
 
         return BatterySnapshot(
@@ -1004,12 +1071,20 @@ nonisolated enum SharedSnapshotStore {
     private static let latestCache = DiskSyncedMemoryCache<BatterySnapshot>()
     private static let deviceMapCache = DiskSyncedMemoryCache<[String: BatterySnapshot]>()
 
+    private static let resolvedContainer: (url: URL?, isAppGroup: Bool) = {
+        if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+            return (groupURL, true)
+        }
+        return (FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first, false)
+    }()
+
     static var isAppGroupActive: Bool {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil
+        resolvedContainer.isAppGroup
     }
 
-    private static var sharedDefaults: UserDefaults {
-        UserDefaults(suiteName: appGroupID) ?? .standard
+    static var sharedDefaults: UserDefaults {
+        guard resolvedContainer.isAppGroup else { return .standard }
+        return UserDefaults(suiteName: appGroupID) ?? .standard
     }
 
     static var activeDeviceId: String? {
@@ -1028,10 +1103,7 @@ nonisolated enum SharedSnapshotStore {
     }
 
     static func containerDirectory() -> URL? {
-        if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
-            return groupURL
-        }
-        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        resolvedContainer.url
     }
 
     static func appDataDirectory() -> URL? {
@@ -1081,7 +1153,6 @@ nonisolated enum SharedSnapshotStore {
             deviceMapCache.update(value: dict, at: mapURL)
         }
 
-        // 确保多电池独立档案自动同步注册
         BatteryProfileStore.ensureProfile(for: snapshot)
 
         if makeActive {
@@ -1096,11 +1167,16 @@ nonisolated enum SharedSnapshotStore {
         let lastReload = sharedDefaults.double(forKey: lastReloadKey)
         let now = Date().timeIntervalSince1970
 
+        // 当 60B 快帧补齐为 124B 整页电芯与循环数据时，立即放行刷新小组件，避免首连大号小组件漏刷电芯柱谱
+        let cellTelemetryArrived = (previous?.cellVoltages == nil && snapshot.cellVoltages != nil)
+            || (previous?.cycleCount == nil && snapshot.cycleCount != nil)
+
         let stateChanged = (previous == nil)
             || (previous?.deviceId != snapshot.deviceId)
             || (previous?.socPercent != snapshot.socPercent)
             || (previous?.chargeStateText != snapshot.chargeStateText)
             || (previous?.hasHardwareFault != snapshot.hasHardwareFault)
+            || cellTelemetryArrived
 
         if forceReloadWidget || stateChanged || (now - lastReload) >= 30 {
             sharedDefaults.set(now, forKey: lastReloadKey)
@@ -1108,7 +1184,6 @@ nonisolated enum SharedSnapshotStore {
         }
     }
 
-    /// 加载当前激活电池的快照
     static func load() -> BatterySnapshot? {
         let dict = loadAllByDevice()
         if let activeId = sharedDefaults.string(forKey: activeDeviceKey),
@@ -1118,7 +1193,6 @@ nonisolated enum SharedSnapshotStore {
         return loadLatestRaw() ?? dict.values.max(by: { $0.timestamp < $1.timestamp })
     }
 
-    /// 按指定 deviceId 加载某块电池快照（供多电池小组件及离线切换档案使用）
     static func load(for deviceId: String?) -> BatterySnapshot? {
         guard let id = deviceId, !id.isEmpty, id != "auto" else {
             return load()
@@ -1129,7 +1203,6 @@ nonisolated enum SharedSnapshotStore {
         return nil
     }
 
-    /// 离线或手动切换当前激活查看的电池档案
     @discardableResult
     static func switchActiveDevice(to deviceId: String) -> BatterySnapshot? {
         activeDeviceId = deviceId
@@ -1154,7 +1227,10 @@ nonisolated enum SharedSnapshotStore {
            let mapData = try? JSONEncoder().encode(dict) {
             try? mapData.write(to: mapURL, options: .atomic)
             deviceMapCache.update(value: dict, at: mapURL)
+        } else {
+            deviceMapCache.clear()
         }
+
         if activeDeviceId == deviceId {
             if let fallback = dict.values.max(by: { $0.timestamp < $1.timestamp }) {
                 _ = switchActiveDevice(to: fallback.deviceId)
@@ -1163,6 +1239,7 @@ nonisolated enum SharedSnapshotStore {
                 if let latestURL = latestFileURL {
                     try? FileManager.default.removeItem(at: latestURL)
                 }
+                latestCache.clear()
             }
         }
     }
@@ -1200,7 +1277,7 @@ nonisolated enum SharedRideStore {
         try? data.write(to: url, options: .atomic)
         cache.update(value: summary, at: url)
 
-        let defaults = UserDefaults(suiteName: SharedSnapshotStore.appGroupID) ?? .standard
+        let defaults = SharedSnapshotStore.sharedDefaults
         let lastReload = defaults.double(forKey: lastRideReloadKey)
         let now = Date().timeIntervalSince1970
 

@@ -49,7 +49,6 @@ struct BatteryHomeView: View {
 
                         batteryHeroDecisionCard(snap: snap, prediction: prediction)
 
-                        // 仅当充电倒计时归属于当前查看的这块电池时才在首页展示，防止多电切换串台
                         if let session = charging.activeSession,
                            (session.deviceId == nil || session.deviceId == snap.deviceId) {
                             ChargingCountdownCard(session: session)
@@ -81,15 +80,16 @@ struct BatteryHomeView: View {
                 Menu {
                     Section("切换已保存的电池档案 (\(ble.savedProfiles.count))") {
                         ForEach(ble.savedProfiles) { profile in
-                            let cachedSOC = SharedSnapshotStore.load(for: profile.deviceId)?.socExact
+                            let cachedSOC = SharedSnapshotStore.load(for: profile.deviceId)?.validSOCExact
                             let socLabel = cachedSOC.map { String(format: "%.0f%%", $0) } ?? "--"
+                            let safeAh = Int((profile.validRatedAh ?? 24.0).rounded())
                             let isCurrent = (profile.deviceId == (ble.latestSnapshot?.deviceId ?? ble.activeProfileId))
 
                             Button {
                                 ble.switchViewingProfile(to: profile)
                             } label: {
                                 Label(
-                                    "\(profile.displayName)（\(socLabel) · \(Int(profile.ratedAh))Ah）",
+                                    "\(profile.displayName)（\(socLabel) · \(safeAh)Ah）",
                                     systemImage: isCurrent ? "checkmark.circle.fill" : "battery.100percent"
                                 )
                             }
@@ -151,6 +151,7 @@ struct BatteryHomeView: View {
                 .overlay(Capsule().stroke(Color.primary.opacity(0.05), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("室外天气 \(ride.outdoorTempC.map { String(format: "%.1f度", $0) } ?? "未同步")，点击刷新")
 
             Button {
                 onOpenScanner()
@@ -163,6 +164,7 @@ struct BatteryHomeView: View {
                     .overlay(Circle().stroke(Color.primary.opacity(0.05), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("搜索附近蓝牙电池")
         }
         .padding(.top, 4)
     }
@@ -212,6 +214,7 @@ struct BatteryHomeView: View {
                 .foregroundStyle(.secondary)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 离线补能与异常置顶横幅
@@ -245,6 +248,7 @@ struct BatteryHomeView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭充电提醒横幅")
         }
         .padding(13)
         .consumerCard()
@@ -307,13 +311,19 @@ struct BatteryHomeView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 首屏核心决策主卡
+    // MARK: - 首屏核心决策主卡（SOC 未知时诚实展示 --.-% 而非伪造 0.0%）
     private func batteryHeroDecisionCard(snap: BatterySnapshot, prediction: RangePredictionResult) -> some View {
         let effPrefs = activeEffectivePrefs
         return TimelineView(.periodic(from: .now, by: 30.0)) { context in
             let now = context.date
             let freshness = snap.freshness(isConnected: isActiveSnapshotLiveConnected, now: now)
-            let soc = snap.socExact ?? 0
+            let validSOC = snap.validSOCExact
+            let barRatio: Double = {
+                if let s = validSOC {
+                    return s > 0 ? min(max(s / 100.0, 0.04), 1.0) : 0.0
+                }
+                return min(max(snap.remainingAh / snap.effectiveRatedAh, 0.0), 1.0)
+            }()
 
             ZStack(alignment: .topTrailing) {
                 Circle()
@@ -368,9 +378,11 @@ struct BatteryHomeView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.85))
                             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                Text(String(format: "%.1f", soc))
+                                Text(validSOC.map { String(format: "%.1f", $0) } ?? "--.-")
                                     .font(.system(size: 54, weight: .heavy, design: .rounded))
                                     .monospacedDigit()
+                                    .minimumScaleFactor(0.7)
+                                    .lineLimit(1)
                                     .foregroundStyle(.white)
                                 Text("%")
                                     .font(.title2.bold())
@@ -400,6 +412,8 @@ struct BatteryHomeView: View {
                                 Text("\(prediction.expectedKm)")
                                     .font(.system(size: 36, weight: .heavy, design: .rounded))
                                     .monospacedDigit()
+                                    .minimumScaleFactor(0.75)
+                                    .lineLimit(1)
                                     .foregroundStyle(.white)
                                 Text("km")
                                     .font(.headline)
@@ -415,9 +429,11 @@ struct BatteryHomeView: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.black.opacity(0.20))
-                            Capsule()
-                                .fill(Color.white)
-                                .frame(width: geo.size.width * min(max(soc / 100.0, 0.04), 1.0))
+                            if barRatio > 0 {
+                                Capsule()
+                                    .fill(Color.white)
+                                    .frame(width: geo.size.width * barRatio)
+                            }
                         }
                     }
                     .frame(height: 9)
@@ -471,6 +487,7 @@ struct BatteryHomeView: View {
             return String(format: "%+.2f A · 倍率 %.2fC", snap.currentAmps, snap.currentCRate)
         }()
         let outTempStr = ride.outdoorTempC.map { String(format: "%.1f°C", $0) } ?? "--"
+        let safeRatedAh = snap.effectiveRatedAh
 
         return LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
             IconMetricCard(
@@ -492,7 +509,7 @@ struct BatteryHomeView: View {
                 tint: ConsumerTheme.emeraldStart,
                 title: "剩余能量 / 容量",
                 value: String(format: "%.0f Wh", snap.remainingEnergyWh),
-                subtitle: String(format: "%.2f / %.0f Ah · 均耗 %.1fWh/km", snap.remainingAh, snap.ratedAh, prediction.basisWhPerKm)
+                subtitle: String(format: "%.2f / %.0f Ah · 均耗 %.1fWh/km", max(0, snap.remainingAh), safeRatedAh, prediction.basisWhPerKm)
             )
             IconMetricCard(
                 icon: "thermometer.medium",
@@ -513,8 +530,12 @@ struct BatteryHomeView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("电芯一致性透视（\(count) 串磷酸铁锂）")
                         .font(.system(.subheadline, design: .rounded, weight: .bold))
-                    if let minV = snap.minCellVoltage, let maxV = snap.maxCellVoltage {
-                        Text(String(format: "最低 %.3fV ~ 最高 %.3fV · 压差 %d mV", minV, maxV, snap.cellDeltaMV ?? 0))
+                    if let minV = snap.minCellVoltage, let maxV = snap.maxCellVoltage, let delta = snap.cellDeltaMV {
+                        Text(String(format: "最低 %.3fV ~ 最高 %.3fV · 压差 %d mV", minV, maxV, delta))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else if let delta = snap.cellDeltaMV {
+                        Text("单串最大压差 \(delta) mV")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -571,6 +592,11 @@ struct BatteryHomeView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 10)
                 .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    String(format: "%d串电芯电压均衡柱状图，最低 %.3f 伏，最高 %.3f 伏，压差 %d 毫伏",
+                           count, minV, maxV, snap.cellDeltaMV ?? 0)
+                )
 
                 if showAllCellsDetail, let cells = snap.cellVoltages {
                     Divider()
@@ -585,12 +611,14 @@ struct BatteryHomeView: View {
 
                                 GeometryReader { geo in
                                     let v = voltage ?? 0
-                                    let ratio = min(max((v - 2.75) / (3.65 - 2.75), 0.06), 1.0)
+                                    let ratio = voltage != nil ? min(max((v - 2.75) / (3.65 - 2.75), 0.06), 1.0) : 0.0
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(Color.primary.opacity(0.07))
-                                        Capsule()
-                                            .fill(isUnder ? Color.red : ConsumerTheme.emeraldStart.opacity(0.85))
-                                            .frame(width: geo.size.width * ratio)
+                                        if ratio > 0 {
+                                            Capsule()
+                                                .fill(isUnder ? Color.red : ConsumerTheme.emeraldStart.opacity(0.85))
+                                                .frame(width: geo.size.width * ratio)
+                                        }
                                     }
                                 }
                                 .frame(height: 8)
@@ -600,6 +628,7 @@ struct BatteryHomeView: View {
                                     .foregroundStyle(isUnder ? .red : .primary)
                                     .frame(width: 58, alignment: .trailing)
                             }
+                            .accessibilityElement(children: .combine)
                         }
                     }
                     .padding(.top, 2)
@@ -836,5 +865,6 @@ struct BatteryScannerSheet: View {
                 .foregroundStyle(isBound && ble.isConnected ? ConsumerTheme.emeraldStart : .secondary)
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }

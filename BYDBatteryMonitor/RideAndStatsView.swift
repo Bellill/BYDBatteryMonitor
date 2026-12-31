@@ -149,6 +149,7 @@ struct RideAndStatsView: View {
                     Text(ride.gpsStatusText)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
@@ -193,6 +194,8 @@ struct RideAndStatsView: View {
                     Text(String(format: "%.1f", ride.currentSpeedKmh))
                         .font(.system(size: 62, weight: .heavy, design: .rounded))
                         .monospacedDigit()
+                        .minimumScaleFactor(0.65)
+                        .lineLimit(1)
                         .contentTransition(.numericText())
                     Text("km/h")
                         .font(.system(.subheadline, design: .rounded, weight: .semibold))
@@ -203,19 +206,21 @@ struct RideAndStatsView: View {
                 VStack {
                     Spacer()
                     if let snap = ble.latestSnapshot {
-                        let soc = snap.socExact ?? 0
+                        let socText = snap.validSOCExact.map { String(format: "%.0f%%", $0) } ?? "--%"
                         let activeCare = ble.activeProfile?.careState ?? charging.careState
                         let pred = RangePredictionEngine.predict(snapshot: snap, prefs: effPrefs, care: activeCare)
                         HStack(spacing: 8) {
                             Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bolt.batteryblock.fill")
                                 .font(.caption)
                                 .foregroundStyle(accent)
-                            Text(String(format: "%.0f%%", soc))
+                            Text(socText)
                                 .font(.system(.subheadline, design: .rounded, weight: .bold))
                                 .monospacedDigit()
                             Text("约 \(pred.expectedKm) km (\(pred.conservativeKm)~\(pred.ecoKm))")
                                 .font(.system(.caption, design: .rounded, weight: .semibold))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
@@ -235,7 +240,10 @@ struct RideAndStatsView: View {
                     }
                 }
             }
-            .frame(width: 226, height: 214)
+            .frame(width: 232, height: 222)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(String(format: "当前时速 %.1f 公里每小时", ride.currentSpeedKmh))
 
             Divider().opacity(0.6)
 
@@ -256,10 +264,13 @@ struct RideAndStatsView: View {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
                     .font(.system(.title3, design: .rounded, weight: .bold))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 if !unit.isEmpty {
                     Text(unit)
                         .font(.system(size: 11, weight: .semibold))
@@ -268,6 +279,7 @@ struct RideAndStatsView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
     private var cockpitActionConsole: some View {
@@ -350,6 +362,7 @@ struct RideAndStatsView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("屏幕常亮，当前\(ride.keepScreenOn ? "已开启" : "已关闭")")
         }
     }
 
@@ -395,14 +408,15 @@ struct RideAndStatsView: View {
         }
     }
 
+    // 绑定预纠偏坐标缓存 activePolylineCoordinates，消除每秒计时重绘触发的 O(N) GCJ-02 重复计算
     private var cockpitMapPreviewCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("实时路线地图（国内道路纠偏）", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
                     .font(.system(.subheadline, design: .rounded, weight: .bold))
                 Spacer()
-                if !ride.activeTrackPoints.isEmpty {
-                    Text("\(ride.activeTrackPoints.count) 点")
+                if !ride.activePolylineCoordinates.isEmpty {
+                    Text("\(ride.activePolylineCoordinates.count) 点")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -425,12 +439,12 @@ struct RideAndStatsView: View {
 
             Map(position: $mapCamera) {
                 UserAnnotation()
-                if ride.activeTrackPoints.count >= 2 {
-                    MapPolyline(coordinates: ride.activeTrackPoints.map(\.mapCoordinate))
+                if ride.activePolylineCoordinates.count >= 2 {
+                    MapPolyline(coordinates: ride.activePolylineCoordinates)
                         .stroke(ConsumerTheme.emeraldStart, lineWidth: 5)
                 }
-                if let first = ride.activeTrackPoints.first {
-                    Marker("出发点", coordinate: first.mapCoordinate)
+                if let firstCoord = ride.activePolylineCoordinates.first {
+                    Marker("出发点", coordinate: firstCoord)
                         .tint(.green)
                 }
             }
@@ -653,6 +667,7 @@ struct RideAndStatsView: View {
         }
         .padding(14)
         .consumerCard()
+        .accessibilityElement(children: .combine)
     }
 
     private func historyMiniTag(icon: String, text: String) -> some View {
@@ -679,12 +694,12 @@ struct FullScreenRideMapView: View {
         ZStack(alignment: .top) {
             Map(position: $mapCamera) {
                 UserAnnotation()
-                if ride.activeTrackPoints.count >= 2 {
-                    MapPolyline(coordinates: ride.activeTrackPoints.map(\.mapCoordinate))
+                if ride.activePolylineCoordinates.count >= 2 {
+                    MapPolyline(coordinates: ride.activePolylineCoordinates)
                         .stroke(ConsumerTheme.emeraldStart, lineWidth: 5)
                 }
-                if let first = ride.activeTrackPoints.first {
-                    Marker("出发点", coordinate: first.mapCoordinate)
+                if let firstCoord = ride.activePolylineCoordinates.first {
+                    Marker("出发点", coordinate: firstCoord)
                         .tint(.green)
                 }
             }
@@ -702,7 +717,7 @@ struct FullScreenRideMapView: View {
                 Spacer()
                 if let snap = snapshot {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(String(format: "%.0f%%", snap.socExact ?? 0))
+                        Text(snap.validSOCExact.map { String(format: "%.0f%%", $0) } ?? "--%")
                             .font(.system(.headline, design: .rounded, weight: .bold))
                             .foregroundStyle(ConsumerTheme.emeraldStart)
                         Text("约 \(snap.smartEstimatedRangeKm(prefs: prefs)) km")
@@ -717,6 +732,7 @@ struct FullScreenRideMapView: View {
                         .font(.title2)
                         .foregroundStyle(.secondary)
                 }
+                .accessibilityLabel("关闭全屏地图")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -732,6 +748,7 @@ struct RideTrackDetailView: View {
     let summary: RideSummary
 
     @State private var points: [TrackPoint] = []
+    @State private var cachedMapCoordinates: [CLLocationCoordinate2D] = []
     @State private var detailCamera: MapCameraPosition = .automatic
     @State private var gpxExportURL: URL?
     @State private var selectedChartTab: Int = 0
@@ -757,16 +774,16 @@ struct RideTrackDetailView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
                 Map(position: $detailCamera) {
-                    if points.count >= 2 {
-                        MapPolyline(coordinates: points.map(\.mapCoordinate))
+                    if cachedMapCoordinates.count >= 2 {
+                        MapPolyline(coordinates: cachedMapCoordinates)
                             .stroke(ConsumerTheme.emeraldStart, lineWidth: 5)
                     }
-                    if let first = points.first {
-                        Marker("起点", coordinate: first.mapCoordinate)
+                    if let first = cachedMapCoordinates.first {
+                        Marker("起点", coordinate: first)
                             .tint(.green)
                     }
-                    if let last = points.last, points.count >= 2 {
-                        Marker("终点", coordinate: last.mapCoordinate)
+                    if let last = cachedMapCoordinates.last, cachedMapCoordinates.count >= 2 {
+                        Marker("终点", coordinate: last)
                             .tint(.red)
                     }
                 }
@@ -855,7 +872,9 @@ struct RideTrackDetailView: View {
         .onAppear {
             let loaded = RidingManager.shared.loadTrackPoints(for: summary.id)
             points = loaded
-            detailCamera = Self.cameraForPoints(loaded)
+            let coords = loaded.map(\.mapCoordinate)
+            cachedMapCoordinates = coords
+            detailCamera = Self.cameraForCoordinates(coords)
             gpxExportURL = RidingManager.shared.exportGPXFile(for: summary)
         }
     }
@@ -915,6 +934,7 @@ struct RideTrackDetailView: View {
             }
             .chartYScale(domain: .automatic(includesZero: selectedChartTab != 2))
             .frame(height: 165)
+            .accessibilityLabel("行程动态曲线图")
         }
         .padding(16)
         .consumerCard()
@@ -934,11 +954,11 @@ struct RideTrackDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .consumerCard()
+        .accessibilityElement(children: .combine)
     }
 
-    private static func cameraForPoints(_ points: [TrackPoint]) -> MapCameraPosition {
-        guard !points.isEmpty else { return .automatic }
-        let coords = points.map(\.mapCoordinate)
+    private static func cameraForCoordinates(_ coords: [CLLocationCoordinate2D]) -> MapCameraPosition {
+        guard !coords.isEmpty else { return .automatic }
         var minLat = coords[0].latitude, maxLat = coords[0].latitude
         var minLon = coords[0].longitude, maxLon = coords[0].longitude
         for c in coords {

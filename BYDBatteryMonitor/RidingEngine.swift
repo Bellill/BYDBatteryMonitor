@@ -70,7 +70,6 @@ nonisolated struct RideSummary: Codable, Identifiable, Equatable, Sendable {
     var minLoadVoltage: Double? = nil
     var maxLoadDeltaMV: Int? = nil
 
-    // V1.6 新增：标记本次骑行关联的电池 ID 与名称（向后兼容旧记录）
     var batteryDeviceId: String? = nil
     var batteryDisplayName: String? = nil
 }
@@ -116,7 +115,6 @@ nonisolated struct FullAppBackupArchive: Codable, Sendable {
     var healthSamples: [BatteryHealthSample]? = nil
     var latestSnapshot: BatterySnapshot? = nil
 
-    // V1.6 多电池独立档案与分设备快照字典
     var batteryProfiles: [BatteryDeviceProfile]? = nil
     var snapshotsByDevice: [String: BatterySnapshot]? = nil
 }
@@ -170,6 +168,8 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     @Published var elapsedSeconds: Int = 0
     @Published var movingSeconds: Int = 0
     @Published var activeTrackPoints: [TrackPoint] = []
+    /// 增量预纠偏 GCJ-02 地图轨迹坐标缓存（避免每秒计时刷新在主线程对全量历史轨迹点重复执行三角函数纠偏）
+    @Published var activePolylineCoordinates: [CLLocationCoordinate2D] = []
     @Published var currentLocation: CLLocation?
     @Published var gpsStatusText: String = "等待定位"
 
@@ -257,7 +257,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         if rideStartDeviceId == nil {
             rideStartDeviceId = snap.deviceId
-            rideStartSOC = snap.socExact
+            rideStartSOC = snap.validSOCExact
             rideStartRemainingAh = snap.remainingAh
         }
 
@@ -270,7 +270,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             } else {
                 tripMinLoadVoltage = snap.totalVoltage
             }
-            if let delta = snap.cellDeltaMV {
+            if let delta = snap.cellDeltaMV, delta >= 0 {
                 tripMaxLoadDeltaMV = max(tripMaxLoadDeltaMV ?? 0, delta)
             }
         }
@@ -340,6 +340,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         elapsedSeconds = 0
         movingSeconds = 0
         activeTrackPoints.removeAll()
+        activePolylineCoordinates.removeAll()
         lastValidLocation = currentLocation
         lastTrackSavedLocation = nil
         gpsAltitudeAnchorMeters = nil
@@ -349,7 +350,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
         latestLiveBMSSnapshot = snap
         rideStartDeviceId = snap?.deviceId
-        rideStartSOC = snap?.socExact
+        rideStartSOC = snap?.validSOCExact
         rideStartRemainingAh = snap?.remainingAh
 
         startBarometerIfAvailable()
@@ -394,11 +395,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         let endDeviceId = snap?.deviceId
         let effectiveDeviceId = rideStartDeviceId ?? endDeviceId
 
-        // 校验起止是否为同一块电池，且中途未发生充电跳变，防止换电或中途补电污染单块电池的 EWMA 电耗
         let isSameBattery = (rideStartDeviceId == nil) || (endDeviceId == nil) || (rideStartDeviceId == endDeviceId)
         let hadMidTripCharge = BatteryIntelligenceCenter.shared.lastChargeDetected(for: effectiveDeviceId) > startTime
 
-        let endSOC: Double? = isSameBattery ? snap?.socExact : nil
+        let endSOC: Double? = isSameBattery ? snap?.validSOCExact : nil
         var consumedAh: Double? = nil
         if isSameBattery,
            !hadMidTripCharge,
@@ -448,14 +448,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             rideSummaries.insert(summary, at: 0)
             saveRideIndex()
 
-            lifetimeStats.completedTripsKm += currentTripKm
-            lifetimeStats.allTimeMaxSpeedKmh = max(lifetimeStats.allTimeMaxSpeedKmh, tripMaxSpeedKmh)
-            lifetimeStats.allTimeClimbMeters += tripClimbMeters
-            lifetimeStats.maxSingleClimbMeters = max(lifetimeStats.maxSingleClimbMeters, tripClimbMeters)
-            if finalAvg > 0 {
-                lifetimeStats.lastAvgSpeedKmh = finalAvg
-            }
-            lifetimeStats.rideCount += 1
+            recalculateLifetimeStatsFromSummaries(preserveHistoricalPeak: false)
             saveLifetimeStats()
             rebuildEWMAFromRideHistory()
         }
@@ -479,6 +472,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         currentTripKm = 0.0
         rideStartDeviceId = nil
         activeTrackPoints.removeAll()
+        activePolylineCoordinates.removeAll()
         timerTask?.cancel()
         timerTask = nil
         stopBarometer()
@@ -487,6 +481,8 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         if bgModes.contains("location") {
             locationManager.allowsBackgroundLocationUpdates = false
         }
+        locationManager.stopUpdatingLocation()
+        BYDBatteryBLEManager.shared.cancelRideBackgroundReconnectIfIdle()
         updateIdleTimer()
     }
 
@@ -496,17 +492,36 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         syncWidgetSummary(forceReload: true)
     }
 
+    /// 删除历史行程后同步重算生涯总里程、次数、最高时速与总爬升，防止误录或漂移记录残留虚高数据
     func deleteRideSummary(_ summary: RideSummary) {
         rideSummaries.removeAll { $0.id == summary.id }
         if let trackURL = trackFileURL(for: summary.id) {
             try? FileManager.default.removeItem(at: trackURL)
         }
         saveRideIndex()
+        recalculateLifetimeStatsFromSummaries(preserveHistoricalPeak: false)
+        saveLifetimeStats()
         rebuildEWMAFromRideHistory()
+        syncWidgetSummary(forceReload: true)
+    }
+
+    func recalculateLifetimeStatsFromSummaries(preserveHistoricalPeak: Bool, importedPeakSpeed: Double = 0) {
+        let sorted = rideSummaries.sorted { $0.startTime > $1.startTime }
+        lifetimeStats.completedTripsKm = sorted.reduce(0.0) { $0 + $1.distanceKm }
+        let maxInList = sorted.map(\.maxSpeedKmh).max() ?? 0.0
+        if preserveHistoricalPeak {
+            lifetimeStats.allTimeMaxSpeedKmh = max(importedPeakSpeed, maxInList)
+        } else {
+            lifetimeStats.allTimeMaxSpeedKmh = maxInList
+        }
+        lifetimeStats.allTimeClimbMeters = sorted.reduce(0.0) { $0 + $1.climbMeters }
+        lifetimeStats.maxSingleClimbMeters = sorted.map(\.climbMeters).max() ?? 0.0
+        lifetimeStats.lastAvgSpeedKmh = sorted.first?.avgSpeedKmh ?? 0.0
+        lifetimeStats.rideCount = sorted.count
     }
 
     private func resolvePrimaryLegacyDeviceId() -> String? {
-        let defaults = UserDefaults(suiteName: SharedSnapshotStore.appGroupID) ?? .standard
+        let defaults = SharedSnapshotStore.sharedDefaults
         if let saved = defaults.string(forKey: primaryLegacyDeviceKey), !saved.isEmpty {
             return saved
         }
@@ -518,7 +533,6 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         return nil
     }
 
-    /// 按每块电池各自的关联行程独立回放训练 EWMA 实测电耗，避免主备电池容量或车型不同造成能耗串味
     func rebuildEWMAFromRideHistory() {
         let profiles = BatteryProfileStore.loadAll()
         let chronological = rideSummaries.sorted { $0.startTime < $1.startTime }
@@ -593,7 +607,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         return (nil, nil, nil, 0.0, 0)
     }
 
-    // MARK: - 气压计高精爬升检测
+    // MARK: - 气压计高精爬升检测（Info.plist 键名修复后自动生效）
     private func startBarometerIfAvailable() {
         guard CMAltimeter.isRelativeAltitudeAvailable(),
               Bundle.main.object(forInfoDictionaryKey: "NSMotionUsageDescription") != nil else {
@@ -715,8 +729,13 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         guard let loc = locations.last, loc.horizontalAccuracy >= 0 else { return }
 
         if loc.horizontalAccuracy <= 1000 {
-            if currentLocation == nil { currentLocation = loc }
+            if currentLocation == nil || !isRecording { currentLocation = loc }
             Task { await fetchOutdoorWeatherIfNeeded(for: loc.coordinate, force: false) }
+            if !isRecording {
+                gpsStatusText = "GPS 良好 (待机省电)"
+                manager.stopUpdatingLocation()
+                return
+            }
         }
 
         guard loc.horizontalAccuracy <= 40 else {
@@ -786,7 +805,13 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             }
         }
 
-        if lastTrackSavedLocation == nil || loc.distance(from: lastTrackSavedLocation!) >= 4.0 {
+        // 安全解包替代原先的 lastTrackSavedLocation! 强制解包，并增量缓存单次纠偏后的 GCJ-02 坐标
+        let shouldSaveTrackPoint: Bool = {
+            guard let lastSaved = lastTrackSavedLocation else { return true }
+            return loc.distance(from: lastSaved) >= 4.0
+        }()
+
+        if shouldSaveTrackPoint {
             let bms = BYDBatteryBLEManager.shared.isConnected ? (BYDBatteryBLEManager.shared.latestSnapshot ?? latestLiveBMSSnapshot) : nil
             if let bms = bms {
                 recordLiveBMSSample(bms)
@@ -803,6 +828,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                 cellDeltaMV: bms?.cellDeltaMV
             )
             activeTrackPoints.append(pt)
+            activePolylineCoordinates.append(pt.mapCoordinate)
             lastTrackSavedLocation = loc
         }
 
@@ -1126,7 +1152,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         SharedRideStore.save(summary, forceReloadWidget: forceReload)
     }
 
-    // MARK: - GPX 导出与 V1.6 全量备份（涵盖多电池独立档案、分设备快照、充电账本、异常与健康库）
+    // MARK: - GPX 导出与 V1.6 全量备份
     func exportGPXFile(for summary: RideSummary) -> URL? {
         let pts = loadTrackPoints(for: summary.id)
         guard !pts.isEmpty else { return nil }
@@ -1244,17 +1270,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         saveRideIndex()
 
         lifetimeStats.baseOdometerKm = max(lifetimeStats.baseOdometerKm, archive.lifetimeStats.baseOdometerKm)
-        lifetimeStats.completedTripsKm = rideSummaries.reduce(0.0) { $0 + $1.distanceKm }
-        lifetimeStats.allTimeMaxSpeedKmh = max(
-            archive.lifetimeStats.allTimeMaxSpeedKmh,
-            rideSummaries.map(\.maxSpeedKmh).max() ?? 0
+        recalculateLifetimeStatsFromSummaries(
+            preserveHistoricalPeak: true,
+            importedPeakSpeed: archive.lifetimeStats.allTimeMaxSpeedKmh
         )
-        lifetimeStats.allTimeClimbMeters = rideSummaries.reduce(0.0) { $0 + $1.climbMeters }
-        lifetimeStats.maxSingleClimbMeters = rideSummaries.map(\.climbMeters).max() ?? 0
-        lifetimeStats.rideCount = rideSummaries.count
-        if let latestAvg = rideSummaries.first?.avgSpeedKmh {
-            lifetimeStats.lastAvgSpeedKmh = latestAvg
-        }
         saveLifetimeStats()
         rebuildEWMAFromRideHistory()
         BYDBatteryBLEManager.shared.reloadProfiles()

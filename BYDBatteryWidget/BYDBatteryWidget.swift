@@ -68,28 +68,30 @@ nonisolated struct WidgetBatteryEntityQuery: EntityQuery, Sendable {
 
         for p in profiles {
             let socPrefix: String = {
-                if let soc = snapshots[p.deviceId]?.socExact {
+                if let soc = snapshots[p.deviceId]?.validSOCExact {
                     return String(format: "%.0f%% · ", soc)
                 }
                 return ""
             }()
+            let safeAh = p.validRatedAh ?? 24.0
             list.append(WidgetBatteryEntity(
                 id: p.deviceId,
                 name: p.displayName,
-                detail: "\(socPrefix)\(String(format: "%.0fAh", p.ratedAh)) · \(p.shortIdentifierText)"
+                detail: "\(socPrefix)\(String(format: "%.0fAh", safeAh)) · \(p.shortIdentifierText)"
             ))
         }
         return list
     }
 }
 
-nonisolated struct SelectBatteryWidgetIntent: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource { "选择监控电池" }
+// 保持默认 MainActor 隔离以兼容 @Parameter 合成存储属性，仅对协议要求标记 nonisolated
+struct SelectBatteryWidgetIntent: WidgetConfigurationIntent {
+    nonisolated static var title: LocalizedStringResource { "选择监控电池" }
 
     @Parameter(title: "目标电池")
     var targetBattery: WidgetBatteryEntity?
 
-    init() {}
+    nonisolated init() {}
 }
 
 // MARK: - 2. 时间线实体与多电池 AppIntentTimelineProvider
@@ -127,7 +129,8 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: SelectBatteryWidgetIntent, in context: Context) async -> BatteryTimelineEntry {
-        let resolved = resolveTargetSnapshotAndPrefs(for: configuration)
+        let selectedId = await MainActor.run { configuration.targetBattery?.id }
+        let resolved = resolveTargetSnapshotAndPrefs(selectedId: selectedId)
         let snap = resolved.snapshot ?? .sampleFromRealCapture
         let ride = SharedRideStore.load() ?? .sample
         let pred = RangePredictionEngine.predict(
@@ -151,7 +154,8 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
     func timeline(for configuration: SelectBatteryWidgetIntent, in context: Context) async -> Timeline<BatteryTimelineEntry> {
         let now = Date()
         let ride = SharedRideStore.load()
-        let resolved = resolveTargetSnapshotAndPrefs(for: configuration)
+        let selectedId = await MainActor.run { configuration.targetBattery?.id }
+        let resolved = resolveTargetSnapshotAndPrefs(selectedId: selectedId)
 
         guard let snap = resolved.snapshot else {
             let empty = BatteryTimelineEntry(
@@ -236,9 +240,8 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
         }
     }
 
-    private func resolveTargetSnapshotAndPrefs(for configuration: SelectBatteryWidgetIntent) -> (snapshot: BatterySnapshot?, prefs: VehiclePreferences, care: LiFePO4CareState?, isPinned: Bool) {
+    private func resolveTargetSnapshotAndPrefs(selectedId: String?) -> (snapshot: BatterySnapshot?, prefs: VehiclePreferences, care: LiFePO4CareState?, isPinned: Bool) {
         let basePrefs = VehiclePreferencesStore.load()
-        let selectedId = configuration.targetBattery?.id
         let isPinned = (selectedId != nil && selectedId != "auto")
 
         let targetSnap: BatterySnapshot? = {
@@ -255,7 +258,7 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
     }
 }
 
-// MARK: - 3. 视觉辅助与渐变圆环
+// MARK: - 3. 视觉辅助与渐变圆环（缺失 SOC 显示 --% 诚实占位，支持 VoiceOver 朗读）
 enum WidgetVisual {
     static let emerald = Color(red: 0.07, green: 0.72, blue: 0.48)
     static let chargeBlue = Color(red: 0.14, green: 0.58, blue: 0.96)
@@ -264,7 +267,7 @@ enum WidgetVisual {
         guard let snap = snap else { return emerald }
         if snap.hasHardwareFault || snap.isSubZeroChargingHazard { return .red }
         if snap.currentAmps > 0.25 && !isStale { return chargeBlue }
-        if (snap.socExact ?? 0) <= prefs.lowBatteryWarningPercent { return .orange }
+        if let soc = snap.validSOCExact, soc <= prefs.lowBatteryWarningPercent { return .orange }
         return emerald
     }
 }
@@ -286,22 +289,29 @@ struct WidgetCardBackground: View {
 }
 
 struct BatterySOCRing: View {
-    let soc: Double
+    let soc: Double?
     let accent: Color
     let isCharging: Bool
     let lineWidth: CGFloat
 
     var body: some View {
+        let ringProgress: Double = {
+            guard let s = soc else { return 0.0 }
+            return s > 0 ? min(max(s / 100.0, 0.03), 1.0) : 0.0
+        }()
+
         ZStack {
             Circle()
                 .stroke(accent.opacity(0.16), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0, to: min(max(soc / 100.0, 0.03), 1))
-                .stroke(
-                    AngularGradient(colors: [accent.opacity(0.8), accent], center: .center),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
-                .rotationEffect(.degrees(-90))
+            if ringProgress > 0 {
+                Circle()
+                    .trim(from: 0, to: ringProgress)
+                    .stroke(
+                        AngularGradient(colors: [accent.opacity(0.8), accent], center: .center),
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+            }
 
             VStack(spacing: 0) {
                 if isCharging {
@@ -310,7 +320,7 @@ struct BatterySOCRing: View {
                         .foregroundStyle(accent)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text(String(format: "%.0f", soc))
+                    Text(soc.map { String(format: "%.0f", $0) } ?? "--")
                         .font(.system(.title3, design: .rounded, weight: .heavy))
                         .monospacedDigit()
                     Text("%")
@@ -319,6 +329,10 @@ struct BatterySOCRing: View {
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            soc.map { "剩余电量 \(Int($0.rounded()))%\(isCharging ? "，正在充电" : "")" } ?? "剩余电量未知"
+        )
     }
 }
 
@@ -358,18 +372,20 @@ struct BYDBatteryWidgetEntryView: View {
     }
 
     private func lockCircularView(_ snap: BatterySnapshot) -> some View {
-        let soc = min(max(snap.socExact ?? 0, 0), 100)
-        return Gauge(value: soc, in: 0...100) {
+        let validSOC = snap.validSOCExact
+        let gaugeVal = min(max(validSOC ?? 0, 0), 100)
+        return Gauge(value: gaugeVal, in: 0...100) {
             Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bicycle")
         } currentValueLabel: {
-            Text("\(Int(soc.rounded()))%")
+            Text(validSOC.map { "\(Int($0.rounded()))%" } ?? "--%")
                 .font(.system(.caption, design: .rounded, weight: .bold))
         }
         .gaugeStyle(.accessoryCircular)
     }
 
     private func lockRectangularView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
-        let soc = min(max(snap.socExact ?? 0, 0), 100)
+        let validSOC = snap.validSOCExact
+        let socText = validSOC.map { "\(Int($0.rounded()))%" } ?? "--%"
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Image(systemName: snap.currentAmps > 0.25 ? "bolt.fill" : "bolt.batteryblock.fill")
@@ -386,10 +402,10 @@ struct BYDBatteryWidgetEntryView: View {
                         .font(.caption2.weight(.semibold))
                 }
             }
-            Text("余电 \(Int(soc.rounded()))% · 约 \(pred.expectedKm)km (\(pred.conservativeKm)~\(pred.ecoKm))")
+            Text("余电 \(socText) · 约 \(pred.expectedKm)km (\(pred.conservativeKm)~\(pred.ecoKm))")
                 .font(.system(.caption, design: .rounded, weight: .medium))
                 .lineLimit(1)
-            ProgressView(value: soc, total: 100)
+            ProgressView(value: min(max(validSOC ?? 0, 0), 100), total: 100)
         }
     }
 
@@ -420,7 +436,7 @@ struct BYDBatteryWidgetEntryView: View {
 
             HStack(spacing: 10) {
                 BatterySOCRing(
-                    soc: snap.socExact ?? 0,
+                    soc: snap.validSOCExact,
                     accent: accent,
                     isCharging: snap.currentAmps > 0.25 && !entry.isStale,
                     lineWidth: 7.5
@@ -459,6 +475,7 @@ struct BYDBatteryWidgetEntryView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("刷新电池小组件")
             }
         }
     }
@@ -481,7 +498,7 @@ struct BYDBatteryWidgetEntryView: View {
         return HStack(spacing: 14) {
             VStack(spacing: 6) {
                 BatterySOCRing(
-                    soc: snap.socExact ?? 0,
+                    soc: snap.validSOCExact,
                     accent: accent,
                     isCharging: snap.currentAmps > 0.25 && !entry.isStale,
                     lineWidth: 8.5
@@ -534,6 +551,7 @@ struct BYDBatteryWidgetEntryView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("刷新电池小组件")
                 }
 
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -552,6 +570,8 @@ struct BYDBatteryWidgetEntryView: View {
 
     private func largeView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
+        let safeRatedAh = snap.effectiveRatedAh
+        let cycleValueText = snap.cycleCount.map { "\($0) 次" } ?? "--"
 
         return VStack(alignment: .leading, spacing: 10) {
             mediumView(snap, pred: pred, ride: ride)
@@ -560,14 +580,14 @@ struct BYDBatteryWidgetEntryView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
-                    tintedPillCell(icon: "battery.100", tint: accent, title: "剩余容量", value: String(format: "%.2f / %.0fAh", snap.remainingAh, snap.ratedAh))
+                    tintedPillCell(icon: "battery.100", tint: accent, title: "剩余容量", value: String(format: "%.2f / %.0fAh", max(0, snap.remainingAh), safeRatedAh))
                     tintedPillCell(icon: "waveform.path.ecg", tint: .teal, title: "电芯压差", value: snap.cellDeltaMV.map { "\($0) mV" } ?? "--")
                     tintedPillCell(icon: "checkmark.shield.fill", tint: snap.hasHardwareFault ? .red : .green, title: "保护板状态", value: snap.hasHardwareFault ? "故障告警" : "健康正常")
                 }
                 GridRow {
                     tintedPillCell(icon: "gauge.with.dots.needle.50percent", tint: .indigo, title: "能耗基准", value: String(format: "%.1f Wh/km", pred.basisWhPerKm))
                     tintedPillCell(icon: "sparkles", tint: .cyan, title: "续航可信度", value: "\(pred.confidenceLevel.rawValue)可信度")
-                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "BMS循环", value: "\(snap.cycleCount ?? 0) 次")
+                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "BMS循环", value: cycleValueText)
                 }
             }
 
@@ -606,6 +626,8 @@ struct BYDBatteryWidgetEntryView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(snap.effectiveCellCount)串电芯均衡柱状图，压差 \(snap.cellDeltaMV ?? 0) 毫伏")
             }
             Spacer(minLength: 0)
         }
@@ -632,6 +654,7 @@ struct BYDBatteryWidgetEntryView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(Color.primary.opacity(0.038), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -734,8 +757,8 @@ struct BYDChargingLiveActivity: Widget {
                                 .foregroundStyle(.secondary)
                             Text(timerInterval: state.anchorDate...safeEnd, countsDown: true)
                                 .font(.system(.headline, design: .rounded, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(.cyan)
+                            .monospacedDigit()
+                            .foregroundStyle(.cyan)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {

@@ -42,14 +42,14 @@ nonisolated struct AnomalyEvent: Codable, Identifiable, Equatable, Sendable {
     let category: AnomalyCategory
     let severity: AnomalySeverity
 
-    let whatHappened: String
-    let triggerParameter: String
-    let severityDescription: String
-    let possibleCauses: [String]
-    let recommendedAction: String
+    var whatHappened: String
+    var triggerParameter: String
+    var severityDescription: String
+    var possibleCauses: [String]
+    var recommendedAction: String
 
     let rawFaultHex: String?
-    let snapshotSummary: String
+    var snapshotSummary: String
     var isAcknowledged: Bool = false
 }
 
@@ -138,8 +138,6 @@ final class BatteryIntelligenceCenter: ObservableObject {
     private var anchorsByDevice: [String: BatterySnapshot] = [:]
     private var lastChargeDetectedByDevice: [String: Date] = [:]
     private var lastAnomalyArchiveTimeByCategory: [String: Date] = [:]
-
-    /// 用户在当前快照上点击“我已知晓”后豁免对应告警类别，立即消除首页横幅与底部 Tab 红点；当后续快照恢复正常后再复发时会自动重新告警
     private var dismissedActiveKeys: Set<String> = []
 
     var lastChargeDetectedAt: Date {
@@ -200,6 +198,36 @@ final class BatteryIntelligenceCenter: ObservableObject {
         }
     }
 
+    /// 供沙盒模拟“隔夜离线充满跳变”时将现有锚点回拨 6 小时，贴合真实隔夜离线充电物理时间窗
+    func backdateAnchorForOvernightSimulation(deviceId: String, hoursAgo: Double = 6.0) {
+        let simulatedPast = Date().addingTimeInterval(-max(1.0, hoursAgo) * 3600.0)
+        liveTrackersByDevice.removeValue(forKey: deviceId)
+        guard let existing = anchorsByDevice[deviceId] else { return }
+        let backdated = BatterySnapshot(
+            deviceId: existing.deviceId,
+            deviceName: existing.deviceName,
+            batterySN: existing.batterySN,
+            socExact: existing.socExact,
+            socPercent: existing.socPercent,
+            sohPercent: existing.sohPercent,
+            totalVoltage: existing.totalVoltage,
+            currentAmps: 0.0,
+            remainingAh: existing.remainingAh,
+            ratedAh: existing.ratedAh,
+            cellTempC: existing.cellTempC,
+            mosTempC: existing.mosTempC,
+            maxCellVoltage: existing.maxCellVoltage,
+            minCellVoltage: existing.minCellVoltage,
+            hasHardwareFault: existing.hasHardwareFault,
+            cycleCount: existing.cycleCount,
+            cellCount: existing.cellCount,
+            cellVoltages: existing.cellVoltages,
+            rawFaultHex: existing.rawFaultHex,
+            timestamp: simulatedPast
+        )
+        saveAnchor(backdated)
+    }
+
     // MARK: - 核心入口：处理每次收到的 BMS 快照
     func processIncomingSnapshot(_ snap: BatterySnapshot, isFullPage: Bool, resetDismissedForTest: Bool = false) {
         if resetDismissedForTest {
@@ -214,8 +242,12 @@ final class BatteryIntelligenceCenter: ObservableObject {
             deepEstimatedCapacityAh = cap
         }
 
-        if isFullPage {
-            updateDailyHealthSample(with: snap, newlyEstimatedCapacityAh: deepEstimatedCapacityAh)
+        if isFullPage || deepEstimatedCapacityAh != nil {
+            updateDailyHealthSample(
+                with: snap,
+                newlyEstimatedCapacityAh: deepEstimatedCapacityAh,
+                includeCellDelta: isFullPage
+            )
         }
     }
 
@@ -265,7 +297,6 @@ final class BatteryIntelligenceCenter: ObservableObject {
         anomalyHistory.removeAll { item in
             item.isAcknowledged && (deviceId == nil || item.deviceId == deviceId)
         }
-        // 若历史中所有异常均已清理，同步确保已确认的实时角标保持清空
         if let devId = deviceId {
             let remainingCategories = Set(anomalyHistory.filter { $0.deviceId == devId && !$0.isAcknowledged }.map(\.category))
             activeAnomalies.removeAll { $0.deviceId == devId && !remainingCategories.contains($0.category) }
@@ -278,7 +309,6 @@ final class BatteryIntelligenceCenter: ObservableObject {
         saveAnomalyHistory()
     }
 
-    /// 沙盒专用：一键清除全部测试告警、底部红点以及沙盒故障样本写入的 383mV 压差污染
     func resetAllAnomaliesAndSandboxPollution() {
         dismissedActiveKeys.removeAll()
         activeAnomalies = []
@@ -288,7 +318,6 @@ final class BatteryIntelligenceCenter: ObservableObject {
         liveTrackersByDevice.removeAll()
         saveAnomalyHistory()
 
-        // 清理沙盒模拟设备或测试注入的 383mV 极端带载压差记录
         var healthModified = false
         for i in healthSamples.indices {
             if healthSamples[i].deviceId.hasPrefix("SIMULATOR-") || healthSamples[i].maxLoadCellDeltaMV == 383 {
@@ -320,11 +349,12 @@ final class BatteryIntelligenceCenter: ObservableObject {
         return (avg, filtered.count)
     }
 
-    // MARK: - 按 deviceId 严格隔离的在线充电跟踪与离线容量跳变检测
+    // MARK: - 按 deviceId 严格隔离的在线充电跟踪与离线容量跳变检测（消除双倍记账与瞬时库仑跳变误判）
     private func processChargingAndJumpDetection(_ snap: BatterySnapshot) -> Double? {
         let devId = snap.deviceId
         var estimatedCapFromCharge: Double? = nil
 
+        // 分支 A：正向充电电流 (> +0.30A)
         if snap.currentAmps > 0.30 {
             lastChargeDetectedByDevice[devId] = snap.timestamp
             if var tracker = liveTrackersByDevice[devId] {
@@ -355,7 +385,7 @@ final class BatteryIntelligenceCenter: ObservableObject {
                 )
             }
 
-            if (snap.socExact ?? 0) < 88.0 && snap.currentAmps >= 1.0 {
+            if (snap.validSOCExact ?? 0) < 88.0 && snap.currentAmps >= 1.0 {
                 BatteryProfileStore.updateCareState(for: devId) { care in
                     if let prevA = care.typicalChargerAmps {
                         care.typicalChargerAmps = prevA * 0.8 + snap.currentAmps * 0.2
@@ -367,56 +397,110 @@ final class BatteryIntelligenceCenter: ObservableObject {
             return nil
         }
 
+        // 分支 B：存在挂起的在线充电会话且当前电流已归零（互斥结算，严禁穿透进分支 C 产生二次记账）
         if var tracker = liveTrackersByDevice[devId] {
-            tracker.quietTickCount += 1
-            liveTrackersByDevice[devId] = tracker
-            if tracker.quietTickCount >= 2 {
-                let deltaAh = max(snap.remainingAh, tracker.latestSnap.remainingAh) - tracker.startSnap.remainingAh
-                if deltaAh >= 0.40 {
-                    let endSnap = snap.remainingAh >= tracker.latestSnap.remainingAh ? snap : tracker.latestSnap
-                    let avgAmps = tracker.sampleCount > 0 ? (tracker.ampSum / Double(tracker.sampleCount)) : nil
+            let gapSinceLive = snap.timestamp.timeIntervalSince(tracker.latestSnap.timestamp)
+
+            // 场景 B1：插电连蓝牙后人离开断联（间隔 > 5 分钟），重连时已充满或停充 —— 首帧直接单笔闭环结算
+            if gapSinceLive > 300 {
+                let endSnap = snap.remainingAh >= tracker.latestSnap.remainingAh ? snap : tracker.latestSnap
+                let totalDeltaAh = endSnap.remainingAh - tracker.startSnap.remainingAh
+                let offlineGainAh = snap.remainingAh - tracker.latestSnap.remainingAh
+
+                if totalDeltaAh >= 0.40 {
+                    let mostlyOffline = offlineGainAh >= 1.0
+                    let avgAmps = (!mostlyOffline && tracker.sampleCount > 0) ? (tracker.ampSum / Double(tracker.sampleCount)) : nil
                     let record = buildChargingRecord(
-                        source: .liveBLE,
+                        source: mostlyOffline ? .offlineInferred : .liveBLE,
                         startSnap: tracker.startSnap,
                         endSnap: endSnap,
-                        chargedAh: deltaAh,
-                        peakWatts: tracker.peakWatts,
+                        chargedAh: totalDeltaAh,
+                        peakWatts: mostlyOffline ? nil : tracker.peakWatts,
                         avgAmps: avgAmps,
-                        maxTempC: tracker.maxTempC
+                        maxTempC: mostlyOffline ? nil : tracker.maxTempC
                     )
                     chargingLedger.insert(record, at: 0)
                     saveChargingLedger()
-                    estimatedCapFromCharge = Self.estimateCapacityFromCharge(startSnap: tracker.startSnap, endSnap: endSnap, chargedAh: deltaAh)
+                    lastChargeDetectedByDevice[devId] = snap.timestamp
+                    if mostlyOffline {
+                        recentOfflineChargeNotice = record
+                    }
+                    if record.isFullBalanced {
+                        BatteryProfileStore.updateCareState(for: devId) { care in
+                            care.lastFullChargeDate = snap.timestamp
+                        }
+                    }
+                    estimatedCapFromCharge = Self.estimateCapacityFromCharge(startSnap: tracker.startSnap, endSnap: endSnap, chargedAh: totalDeltaAh)
                 }
                 liveTrackersByDevice.removeValue(forKey: devId)
                 saveAnchor(snap)
                 return estimatedCapFromCharge
             }
-        }
 
-        if let anchor = anchorsByDevice[devId] {
-            let deltaAh = snap.remainingAh - anchor.remainingAh
-            if deltaAh >= 1.50 {
-                lastChargeDetectedByDevice[devId] = snap.timestamp
+            // 场景 B2：蓝牙保持在线状态拔枪，等待连续 2 帧零电流防抖确认（第 1 帧直接返回，不穿透分支 C）
+            tracker.quietTickCount += 1
+            if tracker.quietTickCount < 2 {
+                liveTrackersByDevice[devId] = tracker
+                return nil
+            }
+
+            let endSnap = snap.remainingAh >= tracker.latestSnap.remainingAh ? snap : tracker.latestSnap
+            let deltaAh = endSnap.remainingAh - tracker.startSnap.remainingAh
+            if deltaAh >= 0.40 {
+                let avgAmps = tracker.sampleCount > 0 ? (tracker.ampSum / Double(tracker.sampleCount)) : nil
                 let record = buildChargingRecord(
-                    source: .offlineInferred,
-                    startSnap: anchor,
-                    endSnap: snap,
+                    source: .liveBLE,
+                    startSnap: tracker.startSnap,
+                    endSnap: endSnap,
                     chargedAh: deltaAh,
-                    peakWatts: nil,
-                    avgAmps: nil,
-                    maxTempC: nil
+                    peakWatts: tracker.peakWatts,
+                    avgAmps: avgAmps,
+                    maxTempC: tracker.maxTempC
                 )
                 chargingLedger.insert(record, at: 0)
                 saveChargingLedger()
-                recentOfflineChargeNotice = record
-
                 if record.isFullBalanced {
                     BatteryProfileStore.updateCareState(for: devId) { care in
                         care.lastFullChargeDate = snap.timestamp
                     }
                 }
-                estimatedCapFromCharge = Self.estimateCapacityFromCharge(startSnap: anchor, endSnap: snap, chargedAh: deltaAh)
+                estimatedCapFromCharge = Self.estimateCapacityFromCharge(startSnap: tracker.startSnap, endSnap: endSnap, chargedAh: deltaAh)
+            }
+            liveTrackersByDevice.removeValue(forKey: devId)
+            saveAnchor(snap)
+            return estimatedCapFromCharge
+        }
+
+        // 分支 C：纯离线补能跳变检测（校验离线时长 >= 60s 且隐含平均充电电流符合 <= max(2C, 40A) 物理上限）
+        if let anchor = anchorsByDevice[devId] {
+            let deltaAh = snap.remainingAh - anchor.remainingAh
+            let elapsedSec = snap.timestamp.timeIntervalSince(anchor.timestamp)
+            if deltaAh >= 1.50, elapsedSec >= 60.0 {
+                let impliedAmps = deltaAh / (elapsedSec / 3600.0)
+                let maxPlausibleAmps = max(snap.effectiveRatedAh * 2.0, 40.0)
+
+                if impliedAmps <= maxPlausibleAmps {
+                    lastChargeDetectedByDevice[devId] = snap.timestamp
+                    let record = buildChargingRecord(
+                        source: .offlineInferred,
+                        startSnap: anchor,
+                        endSnap: snap,
+                        chargedAh: deltaAh,
+                        peakWatts: nil,
+                        avgAmps: nil,
+                        maxTempC: nil
+                    )
+                    chargingLedger.insert(record, at: 0)
+                    saveChargingLedger()
+                    recentOfflineChargeNotice = record
+
+                    if record.isFullBalanced {
+                        BatteryProfileStore.updateCareState(for: devId) { care in
+                            care.lastFullChargeDate = snap.timestamp
+                        }
+                    }
+                    estimatedCapFromCharge = Self.estimateCapacityFromCharge(startSnap: anchor, endSnap: snap, chargedAh: deltaAh)
+                }
             }
         }
 
@@ -431,9 +515,9 @@ final class BatteryIntelligenceCenter: ObservableObject {
                                      peakWatts: Double?,
                                      avgAmps: Double?,
                                      maxTempC: Double?) -> ChargingRecord {
-        let rated = endSnap.ratedAh > 1.0 ? endSnap.ratedAh : 24.0
-        let s0 = startSnap.socExact ?? ((startSnap.remainingAh / rated) * 100.0)
-        let s1 = endSnap.socExact ?? ((endSnap.remainingAh / rated) * 100.0)
+        let rated = endSnap.effectiveRatedAh
+        let s0 = startSnap.validSOCExact ?? min(100.0, (max(0.0, startSnap.remainingAh) / rated) * 100.0)
+        let s1 = endSnap.validSOCExact ?? min(100.0, (max(0.0, endSnap.remainingAh) / rated) * 100.0)
         let chargePlatformV = Double(endSnap.effectiveCellCount) * 3.38
         let estWh = chargedAh * chargePlatformV
         let fullBalanced = endSnap.isNearFullCharge || s1 >= 97.5
@@ -459,24 +543,26 @@ final class BatteryIntelligenceCenter: ObservableObject {
     }
 
     private static func estimateCapacityFromCharge(startSnap: BatterySnapshot, endSnap: BatterySnapshot, chargedAh: Double) -> Double? {
-        guard let s0 = startSnap.socExact, let s1 = endSnap.socExact else { return nil }
+        guard let s0 = startSnap.validSOCExact, let s1 = endSnap.validSOCExact else { return nil }
         let deltaSOC = s1 - s0
         guard deltaSOC >= 50.0, chargedAh >= 5.0 else { return nil }
         let inferredFullAh = chargedAh / (deltaSOC / 100.0)
-        let rated = endSnap.ratedAh > 1.0 ? endSnap.ratedAh : 24.0
+        let rated = endSnap.effectiveRatedAh
         guard inferredFullAh >= rated * 0.45 && inferredFullAh <= rated * 1.12 else { return nil }
         return inferredFullAh
     }
 
     // MARK: - 每日健康快照归档
-    private func updateDailyHealthSample(with snap: BatterySnapshot, newlyEstimatedCapacityAh: Double?) {
+    private func updateDailyHealthSample(with snap: BatterySnapshot,
+                                         newlyEstimatedCapacityAh: Double?,
+                                         includeCellDelta: Bool = true) {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let todayKey = df.string(from: snap.timestamp)
 
-        let isResting = abs(snap.currentAmps) <= 0.35
-        let isUnderLoad = snap.currentAmps < -2.0
-        let delta = snap.cellDeltaMV
+        let isResting = includeCellDelta && abs(snap.currentAmps) <= 0.35
+        let isUnderLoad = includeCellDelta && snap.currentAmps < -2.0
+        let delta = includeCellDelta ? snap.cellDeltaMV : nil
 
         if let idx = healthSamples.firstIndex(where: { $0.deviceId == snap.deviceId && $0.dayKey == todayKey }) {
             var item = healthSamples[idx]
@@ -484,10 +570,10 @@ final class BatteryIntelligenceCenter: ObservableObject {
             if let soh = snap.sohPercent { item.bmsReportedSOH = soh }
             if let cyc = snap.cycleCount { item.bmsCycleCount = cyc }
             if let estCap = newlyEstimatedCapacityAh { item.estimatedFullCapacityAh = estCap }
-            if isResting, let d = delta {
+            if isResting, let d = delta, d >= 0 {
                 item.restingCellDeltaMV = min(item.restingCellDeltaMV ?? d, d)
             }
-            if isUnderLoad, let d = delta {
+            if isUnderLoad, let d = delta, d >= 0 {
                 item.maxLoadCellDeltaMV = max(item.maxLoadCellDeltaMV ?? d, d)
                 item.minLoadVoltage = min(item.minLoadVoltage ?? snap.totalVoltage, snap.totalVoltage)
             }
@@ -501,7 +587,7 @@ final class BatteryIntelligenceCenter: ObservableObject {
                 timestamp: snap.timestamp,
                 bmsReportedSOH: snap.sohPercent,
                 bmsCycleCount: snap.cycleCount,
-                ratedAh: snap.ratedAh > 1.0 ? snap.ratedAh : 24.0,
+                ratedAh: snap.effectiveRatedAh,
                 estimatedFullCapacityAh: newlyEstimatedCapacityAh,
                 restingCellDeltaMV: isResting ? delta : nil,
                 maxLoadCellDeltaMV: isUnderLoad ? delta : nil,
@@ -519,13 +605,15 @@ final class BatteryIntelligenceCenter: ObservableObject {
     // MARK: - 五要素结构化异常诊断规则引擎
     static func evaluateAnomalies(for snap: BatterySnapshot) -> [AnomalyEvent] {
         var results: [AnomalyEvent] = []
+        let socDisplay = snap.validSOCExact.map { String(format: "%.1f%%", $0) } ?? "未知SOC"
+        let deltaDisplay = snap.cellDeltaMV.map { "\($0) mV" } ?? "--"
         let summary = String(
-            format: "SOC %.1f%% · 总压 %.2fV · 电流 %+.2fA · 电芯 %.1f°C · 压差 %d mV",
-            snap.socExact ?? 0,
+            format: "SOC %@ · 总压 %.2fV · 电流 %+.2fA · 电芯 %.1f°C · 压差 %@",
+            socDisplay,
             snap.totalVoltage,
             snap.currentAmps,
             snap.cellTempC,
-            snap.cellDeltaMV ?? 0
+            deltaDisplay
         )
 
         let cellExtremes: (minIdx: Int?, maxIdx: Int?) = {
@@ -710,6 +798,7 @@ final class BatteryIntelligenceCenter: ObservableObject {
         return results.sorted { $0.severity.rank > $1.severity.rank }
     }
 
+    /// 归档新异常：若 30 分钟冷却期内 124B 整页帧补齐了 60B 快帧缺失的具体串号（“第 XX 串”），原地升级现有记录不丢详情
     private func archiveNewAnomaliesIfNeeded(_ alerts: [AnomalyEvent]) {
         guard !alerts.isEmpty else { return }
         var changed = false
@@ -719,6 +808,16 @@ final class BatteryIntelligenceCenter: ObservableObject {
             if alert.timestamp.timeIntervalSince(lastDate) >= 1800 {
                 lastAnomalyArchiveTimeByCategory[dedupKey] = alert.timestamp
                 anomalyHistory.insert(alert, at: 0)
+                changed = true
+            } else if alert.triggerParameter.contains("第 "),
+                      let existingIdx = anomalyHistory.firstIndex(where: {
+                          $0.deviceId == alert.deviceId
+                              && $0.category == alert.category
+                              && $0.severity == alert.severity
+                              && !$0.triggerParameter.contains("第 ")
+                      }) {
+                anomalyHistory[existingIdx].triggerParameter = alert.triggerParameter
+                anomalyHistory[existingIdx].snapshotSummary = alert.snapshotSummary
                 changed = true
             }
         }
@@ -736,7 +835,7 @@ final class BatteryIntelligenceCenter: ObservableObject {
         let activeDevId = previous?.deviceId ?? "SIMULATOR-FD9Y0449"
         let activeDevName = previous?.deviceName ?? "FD9Y0449"
         let activeSN = previous?.batterySN ?? "R017739B24G9YA304499"
-        let activeRatedAh = (previous?.ratedAh ?? 24.0) > 1.0 ? (previous?.ratedAh ?? 24.0) : 24.0
+        let activeRatedAh = previous?.effectiveRatedAh ?? 24.0
 
         switch scenario {
         case .healthyCommute:

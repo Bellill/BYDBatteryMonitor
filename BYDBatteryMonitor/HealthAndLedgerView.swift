@@ -142,7 +142,7 @@ struct HealthAndLedgerView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, 24)
+            .padding(.bottom, 40)
         }
     }
 
