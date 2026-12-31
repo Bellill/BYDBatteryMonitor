@@ -896,7 +896,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         ChargingAndCareManager.shared.handleBLEDisconnected()
     }
 
-    // MARK: - 模拟沙盒注入、一键清告警与红点自动自检
+    // MARK: - 模拟沙盒注入、一键清告警与红点自动自检（含快照原样还原与 186 循环数残留清理）
     func injectSimulatorSample() {
         injectDebugScenario(.healthyCommute)
     }
@@ -914,7 +914,14 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         lastLog = "已注入测试场景：\(scenario.rawValue)"
     }
 
-    /// 一键清空所有电池档案上残留的测试故障快照、充电倒计时、桌面通知角标与底部 Tab 红点
+    private func sanitizedCycleCount(for deviceId: String, current: Int?) -> Int? {
+        if deviceId == "SIMULATOR-FD8820" { return 6 }
+        if deviceId.hasPrefix("SIMULATOR-") { return 14 }
+        if !isConnected && current == 186 { return nil }
+        return current
+    }
+
+    /// 一键清空所有电池档案上残留的测试故障快照、186次测试循环数、充电倒计时、桌面通知角标与底部 Tab 红点
     func resetTestAlertsAndRestoreHealthy() {
         ChargingAndCareManager.shared.stopChargingSessionManually()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -926,33 +933,52 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         let allSnaps = SharedSnapshotStore.loadAllByDevice()
         let currentActiveId = latestSnapshot?.deviceId ?? activeProfileId
 
-        for (devId, snap) in allSnaps where !BatteryIntelligenceCenter.evaluateAnomalies(for: snap).isEmpty {
+        for (devId, snap) in allSnaps {
+            let hasAnomalies = !BatteryIntelligenceCenter.evaluateAnomalies(for: snap).isEmpty
+            let hasSandboxCycleResidue = (!isConnected && snap.cycleCount == 186)
+            guard hasAnomalies || hasSandboxCycleResidue else { continue }
+
             let cells = snap.effectiveCellCount
             let rated = snap.ratedAh > 1.0 ? snap.ratedAh : 24.0
-            let cleanSnap = BatterySnapshot(
-                deviceId: devId,
-                deviceName: snap.deviceName,
-                batterySN: snap.batterySN,
-                socExact: 76.5,
-                socPercent: 77,
-                sohPercent: 100.0,
-                totalVoltage: Double(cells) * 3.323,
-                currentAmps: 0.00,
-                remainingAh: rated * 0.765,
-                ratedAh: rated,
-                cellTempC: 19.0,
-                mosTempC: 19.5,
-                maxCellVoltage: 3.324,
-                minCellVoltage: 3.322,
-                hasHardwareFault: false,
-                cycleCount: snap.cycleCount ?? 14,
-                cellCount: cells,
-                cellVoltages: Array(repeating: 3.323, count: cells),
-                rawFaultHex: nil,
-                timestamp: Date()
-            )
+            let restoredCycles = sanitizedCycleCount(for: devId, current: snap.cycleCount)
+            let isSecondSim = (devId == "SIMULATOR-FD8820")
+
+            let cleanSnap: BatterySnapshot
+            if hasAnomalies {
+                cleanSnap = BatterySnapshot(
+                    deviceId: devId,
+                    deviceName: snap.deviceName,
+                    batterySN: snap.batterySN,
+                    socExact: isSecondSim ? 91.0 : 76.5,
+                    socPercent: isSecondSim ? 91 : 77,
+                    sohPercent: 100.0,
+                    totalVoltage: Double(cells) * (isSecondSim ? 3.344 : 3.323),
+                    currentAmps: 0.00,
+                    remainingAh: rated * (isSecondSim ? 0.91 : 0.765),
+                    ratedAh: rated,
+                    cellTempC: 19.0,
+                    mosTempC: 19.5,
+                    maxCellVoltage: isSecondSim ? 3.345 : 3.324,
+                    minCellVoltage: isSecondSim ? 3.343 : 3.322,
+                    hasHardwareFault: false,
+                    cycleCount: restoredCycles,
+                    cellCount: cells,
+                    cellVoltages: Array(repeating: isSecondSim ? 3.344 : 3.323, count: cells),
+                    rawFaultHex: nil,
+                    timestamp: Date()
+                )
+            } else {
+                var copy = snap
+                copy.cycleCount = restoredCycles
+                cleanSnap = copy
+            }
+
             let isCurrent = (devId == currentActiveId)
             SharedSnapshotStore.save(cleanSnap, makeActive: isCurrent, forceReloadWidget: false)
+            // 先移除故障态的 24% 低电锚点再写入恢复快照，防止被误判为离线充电跳变
+            BatteryIntelligenceCenter.shared.removeAnchor(for: devId)
+            BatteryIntelligenceCenter.shared.processIncomingSnapshot(cleanSnap, isFullPage: true)
+
             if isCurrent {
                 latestSnapshot = cleanSnap
                 pageSession.currentMemorySnapshot = cleanSnap
@@ -971,10 +997,19 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         lastLog = "已清空全部测试告警并恢复健康状态"
     }
 
-    /// 沙盒可视化自检：先触发 3 项严重故障点亮底部红点角标，停留 2.2 秒后自动执行完整清除并核验角标归零
+    /// 沙盒可视化自检：备份当前无故障快照 -> 触发 3 项严重故障点亮红点 -> 2.2 秒后自动清除并原样还原快照
     func runRedDotSandboxSelfTest() {
         sandboxTestTask?.cancel()
         isRunningSandboxSelfTest = true
+
+        let backupSnapshot: BatterySnapshot? = {
+            guard var snap = latestSnapshot,
+                  BatteryIntelligenceCenter.evaluateAnomalies(for: snap).isEmpty else {
+                return nil
+            }
+            snap.cycleCount = sanitizedCycleCount(for: snap.deviceId, current: snap.cycleCount)
+            return snap
+        }()
 
         injectDebugScenario(.cellWeakAndFault)
         let injectedCount = BatteryIntelligenceCenter.shared.activeAnomalies.count
@@ -984,10 +1019,21 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             try? await Task.sleep(nanoseconds: 2_200_000_000)
             guard !Task.isCancelled, let self = self else { return }
             self.resetTestAlertsAndRestoreHealthy()
+
+            if let original = backupSnapshot {
+                self.latestSnapshot = original
+                self.pageSession.currentMemorySnapshot = original
+                SharedSnapshotStore.save(original, makeActive: true, forceReloadWidget: false)
+                BatteryIntelligenceCenter.shared.removeAnchor(for: original.deviceId)
+                BatteryIntelligenceCenter.shared.processIncomingSnapshot(original, isFullPage: true)
+                BatteryIntelligenceCenter.shared.resetAllAnomaliesAndSandboxPollution()
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+
             let remaining = BatteryIntelligenceCenter.shared.activeAnomalies.count
             self.isRunningSandboxSelfTest = false
             self.sandboxSelfTestMessage = remaining == 0
-                ? "自检通过：实时异常数 = 0，底部红点角标、首页警告横幅与 383mV 测试压差已全部消除。"
+                ? "自检通过：实时异常数 = 0，底部红点已消除，并已原样还原测试前电池数据。"
                 : "自检提示：仍有 \(remaining) 项活跃异常未清除。"
         }
     }
