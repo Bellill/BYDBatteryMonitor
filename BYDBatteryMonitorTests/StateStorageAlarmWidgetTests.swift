@@ -499,6 +499,50 @@ final class WidgetDataProviderTests: XCTestCase {
         XCTAssertNil(SharedSnapshotStore.load(for: "QA-WGT-A"))
     }
 
+    func testWidgetSyncFeedbackTTLAndDeviceIsolation() {
+        defer { WidgetSyncFeedbackStore.clear() }
+        let now = Date()
+        let syncedB = WidgetSilentRefreshOutcome(
+            status: .synced,
+            message: "蓝牙刚同步",
+            targetDeviceId: "BAT-LOCKED-B",
+            timestamp: now
+        )
+        WidgetSyncFeedbackStore.save(syncedB)
+
+        // 锁定 B 的组件在 90s 有效期内可读，锁定 A 的组件互不干扰
+        XCTAssertEqual(WidgetSyncFeedbackStore.loadValid(for: "BAT-LOCKED-B", now: now.addingTimeInterval(30))?.status, .synced)
+        XCTAssertNil(WidgetSyncFeedbackStore.loadValid(for: "BAT-LOCKED-A", now: now.addingTimeInterval(30)))
+
+        // 超过 90s 自动失效，避免旧提示常驻桌面
+        XCTAssertNil(WidgetSyncFeedbackStore.loadValid(for: "BAT-LOCKED-B", now: now.addingTimeInterval(95)))
+    }
+
+    func testRefreshBatteryIntentRoutesThroughBackgroundBLEBridge() async throws {
+        let previousHandler = BackgroundBLERefreshBridge.shared.refreshHandler
+        defer {
+            BackgroundBLERefreshBridge.shared.refreshHandler = previousHandler
+            WidgetSyncFeedbackStore.clear()
+        }
+
+        var capturedTargetId: String? = nil
+        BackgroundBLERefreshBridge.shared.refreshHandler = { targetId in
+            capturedTargetId = targetId
+            return WidgetSilentRefreshOutcome(
+                status: .synced,
+                message: "蓝牙刚同步",
+                targetDeviceId: targetId,
+                timestamp: Date()
+            )
+        }
+
+        let intent = RefreshBatteryIntent(targetDeviceId: "QA-PINNED-DEV")
+        _ = try await intent.perform()
+
+        XCTAssertEqual(capturedTargetId, "QA-PINNED-DEV")
+        XCTAssertEqual(WidgetSyncFeedbackStore.loadValid(for: "QA-PINNED-DEV")?.message, "蓝牙刚同步")
+    }
+
     func testCorruptedAppGroupJSONGracefulFallbackWithoutCrash() {
         // TC-WGT-03 & TC-EXT-17: 模拟本地 JSON 文件损坏/截断，读取必须平稳返回 nil 或默认配置，绝不崩溃
         guard let container = SharedSnapshotStore.containerDirectory() else {

@@ -1,6 +1,7 @@
 import Foundation
 import WidgetKit
 import ActivityKit
+import AppIntents
 
 // MARK: - 0. Swift 6 并发安全内存缓存盒（消除主线程 3s 轮询高频读盘，跨进程按修改时间自动刷新）
 private nonisolated final class DiskSyncedMemoryCache<T: Sendable>: @unchecked Sendable {
@@ -166,7 +167,7 @@ nonisolated enum VehiclePreferencesStore {
     static func save(_ prefs: VehiclePreferences) {
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(prefs) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         cache.update(value: prefs, at: url)
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -249,7 +250,7 @@ nonisolated enum LiFePO4CareStore {
     static func save(_ state: LiFePO4CareState) {
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         cache.update(value: state, at: url)
     }
 }
@@ -334,7 +335,7 @@ nonisolated enum BatteryProfileStore {
         let sorted = profiles.sorted { $0.lastConnectedAt > $1.lastConnectedAt }
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(sorted) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         cache.update(value: sorted, at: url)
         if reloadWidget {
             WidgetCenter.shared.reloadAllTimelines()
@@ -684,7 +685,7 @@ nonisolated enum ActiveChargingStore {
     static func save(_ session: ActiveChargingSession) {
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(session) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     static func load() -> ActiveChargingSession? {
@@ -1149,7 +1150,7 @@ nonisolated enum SharedSnapshotStore {
 
         if let mapURL = byDeviceFileURL,
            let mapData = try? JSONEncoder().encode(dict) {
-            try? mapData.write(to: mapURL, options: .atomic)
+            try? mapData.write(to: mapURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             deviceMapCache.update(value: dict, at: mapURL)
         }
 
@@ -1159,7 +1160,7 @@ nonisolated enum SharedSnapshotStore {
             activeDeviceId = snapshot.deviceId
             if let latestURL = latestFileURL,
                let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: latestURL, options: .atomic)
+                try? data.write(to: latestURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 latestCache.update(value: snapshot, at: latestURL)
             }
         }
@@ -1210,7 +1211,7 @@ nonisolated enum SharedSnapshotStore {
         if let snap = targetSnap,
            let latestURL = latestFileURL,
            let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: latestURL, options: .atomic)
+            try? data.write(to: latestURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             latestCache.update(value: snap, at: latestURL)
         }
         if let profile = BatteryProfileStore.profile(for: deviceId) {
@@ -1225,7 +1226,7 @@ nonisolated enum SharedSnapshotStore {
         dict.removeValue(forKey: deviceId)
         if let mapURL = byDeviceFileURL,
            let mapData = try? JSONEncoder().encode(dict) {
-            try? mapData.write(to: mapURL, options: .atomic)
+            try? mapData.write(to: mapURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             deviceMapCache.update(value: dict, at: mapURL)
         } else {
             deviceMapCache.clear()
@@ -1244,6 +1245,33 @@ nonisolated enum SharedSnapshotStore {
         }
     }
 
+    /// 修复已有共享文件的锁屏读取权限，补齐缺失的 latest_snapshot.json 并立即通知桌面/锁屏小组件刷新
+    static func ensureUnlockedFileProtectionAndReloadWidget() {
+        let fm = FileManager.default
+        if let dir = containerDirectory(),
+           let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for fileURL in files where fileURL.pathExtension == "json" {
+                try? fm.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: fileURL.path
+                )
+            }
+        }
+
+        if let latestURL = latestFileURL, !fm.fileExists(atPath: latestURL.path) {
+            let dict = loadAllByDevice()
+            let candidate = activeDeviceId.flatMap { dict[$0] }
+                ?? dict.values.max(by: { $0.timestamp < $1.timestamp })
+            if let snap = candidate, let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: latestURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                latestCache.update(value: snap, at: latestURL)
+            }
+        }
+
+        sharedDefaults.set(Date().timeIntervalSince1970, forKey: lastReloadKey)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     static func mergeImportedSnapshots(_ imported: [String: BatterySnapshot]?) {
         guard let imported = imported, !imported.isEmpty else { return }
         var dict = loadAllByDevice()
@@ -1256,7 +1284,7 @@ nonisolated enum SharedSnapshotStore {
         }
         if let mapURL = byDeviceFileURL,
            let mapData = try? JSONEncoder().encode(dict) {
-            try? mapData.write(to: mapURL, options: .atomic)
+            try? mapData.write(to: mapURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             deviceMapCache.update(value: dict, at: mapURL)
         }
     }
@@ -1274,7 +1302,7 @@ nonisolated enum SharedRideStore {
     static func save(_ summary: RideWidgetSummary, forceReloadWidget: Bool = false) {
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(summary) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         cache.update(value: summary, at: url)
 
         let defaults = SharedSnapshotStore.sharedDefaults
@@ -1291,5 +1319,92 @@ nonisolated enum SharedRideStore {
         cache.read(from: fileURL) { data in
             try? JSONDecoder().decode(RideWidgetSummary.self, from: data)
         }
+    }
+}
+
+
+// MARK: - 10. 桌面小组件后台静默蓝牙刷新桥接与 90s 状态回执
+nonisolated struct WidgetSilentRefreshOutcome: Codable, Equatable, Sendable {
+    nonisolated enum Status: String, Codable, Equatable, Sendable {
+        case synced = "synced"
+        case unreachable = "unreachable"
+    }
+
+    let status: Status
+    let message: String
+    let targetDeviceId: String?
+    let timestamp: Date
+}
+
+nonisolated enum WidgetSyncFeedbackStore {
+    static let ttlSeconds: TimeInterval = 90.0
+    private static let fileName = "widget_sync_feedback.json"
+
+    private static var fileURL: URL? {
+        SharedSnapshotStore.containerDirectory()?.appendingPathComponent(fileName)
+    }
+
+    static func save(_ outcome: WidgetSilentRefreshOutcome) {
+        guard let url = fileURL,
+              let data = try? JSONEncoder().encode(outcome) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    static func loadValid(for deviceId: String?, now: Date = Date()) -> WidgetSilentRefreshOutcome? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let outcome = try? JSONDecoder().decode(WidgetSilentRefreshOutcome.self, from: data) else {
+            return nil
+        }
+        let age = now.timeIntervalSince(outcome.timestamp)
+        guard age >= -5.0 && age < ttlSeconds else {
+            return nil
+        }
+        if let target = outcome.targetDeviceId, !target.isEmpty, target != "auto",
+           let req = deviceId, !req.isEmpty, req != "auto",
+           target != req {
+            return nil
+        }
+        return outcome
+    }
+
+    static func clear() {
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+@MainActor
+final class BackgroundBLERefreshBridge {
+    static let shared = BackgroundBLERefreshBridge()
+    var refreshHandler: ((String?) async -> WidgetSilentRefreshOutcome)?
+
+    func runRefresh(for targetDeviceId: String?) async -> WidgetSilentRefreshOutcome? {
+        guard let handler = refreshHandler else { return nil }
+        return await handler(targetDeviceId)
+    }
+}
+
+struct RefreshBatteryIntent: LiveActivityIntent {
+    nonisolated static var title: LocalizedStringResource { "蓝牙静默刷新电池数据" }
+    nonisolated static var openAppWhenRun: Bool { false }
+    nonisolated static var isDiscoverable: Bool { false }
+
+    @Parameter(title: "目标电池标识", default: "auto")
+    var targetDeviceId: String
+
+    nonisolated init() {}
+
+    init(targetDeviceId: String) {
+        self.targetDeviceId = targetDeviceId
+    }
+
+    func perform() async throws -> some IntentResult {
+        let requestedId = self.targetDeviceId
+        if let outcome = await BackgroundBLERefreshBridge.shared.runRefresh(for: requestedId) {
+            WidgetSyncFeedbackStore.save(outcome)
+        }
+        SharedSnapshotStore.ensureUnlockedFileProtectionAndReloadWidget()
+        return .result()
     }
 }

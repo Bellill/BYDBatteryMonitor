@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 @main
 struct BYDBatteryMonitorApp: App {
@@ -9,6 +10,12 @@ struct BYDBatteryMonitorApp: App {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
+    init() {
+        BackgroundBLERefreshBridge.shared.refreshHandler = { targetDeviceId in
+            await BYDBatteryBLEManager.shared.performSilentWidgetRefresh(targetDeviceId: targetDeviceId)
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             if isRunningUnitTests {
@@ -16,6 +23,9 @@ struct BYDBatteryMonitorApp: App {
             } else {
                 ContentView()
                     .environment(\.locale, Locale(identifier: "zh-Hans"))
+                    .onAppear {
+                        SharedSnapshotStore.ensureUnlockedFileProtectionAndReloadWidget()
+                    }
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -33,6 +43,7 @@ struct BYDBatteryMonitorApp: App {
 
             case .background:
                 didEnterBackground = true
+                SharedSnapshotStore.ensureUnlockedFileProtectionAndReloadWidget()
                 BYDBatteryBLEManager.shared.handleScenePhase(
                     isActive: false,
                     isRiding: RidingManager.shared.isRecording

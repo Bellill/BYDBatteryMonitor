@@ -640,6 +640,12 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         activeProfileId = latestSnapshot?.deviceId ?? SharedSnapshotStore.activeDeviceId ?? boundDeviceUUIDString
         setupSessionCallbacks()
         centralManager = CBCentralManager(delegate: self, queue: .main)
+        BackgroundBLERefreshBridge.shared.refreshHandler = { [weak self] targetId in
+            guard let self = self else {
+                return WidgetSilentRefreshOutcome(status: .unreachable, message: "服务未就绪", targetDeviceId: targetId, timestamp: Date())
+            }
+            return await self.performSilentWidgetRefresh(targetDeviceId: targetId)
+        }
     }
 
     private func setupSessionCallbacks() {
@@ -690,6 +696,177 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             return ("蓝牙已就绪", "准备就绪")
         @unknown default:
             return ("蓝牙暂不可用", "请检查系统蓝牙设置与权限")
+        }
+    }
+
+    // MARK: - 桌面小组件后台静默蓝牙抓帧（冷启动等待 + 4.2s 超时 + 后台即用即放）
+    private var isSilentWidgetRefreshing: Bool = false
+
+    func performSilentWidgetRefresh(targetDeviceId: String?) async -> WidgetSilentRefreshOutcome {
+        if isSilentWidgetRefreshing {
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: "正在同步中",
+                targetDeviceId: targetDeviceId,
+                timestamp: Date()
+            )
+        }
+        isSilentWidgetRefreshing = true
+        defer { isSilentWidgetRefreshing = false }
+
+        // 1. 后台冷启动时等待 CoreBluetooth 完成状态初始化（最长等待 1.2s）
+        var stateTicks = 0
+        while (centralManager.state == .unknown || centralManager.state == .resetting) && stateTicks < 12 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            stateTicks += 1
+        }
+
+        guard centralManager.state == .poweredOn else {
+            let msg = centralManager.state == .unauthorized ? "无蓝牙权限" : "手机蓝牙未开"
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: msg,
+                targetDeviceId: targetDeviceId,
+                timestamp: Date()
+            )
+        }
+
+        // 2. 解析小组件请求的目标电池（优先锁定 ID，否则取当前绑定或最近活跃电池）
+        let explicitId: String? = {
+            guard let raw = targetDeviceId, !raw.isEmpty, raw != "auto" else { return nil }
+            return raw
+        }()
+        let resolvedId = explicitId ?? boundDeviceUUIDString ?? activeProfileId ?? SharedSnapshotStore.activeDeviceId
+
+        guard let targetId = resolvedId, !targetId.isEmpty else {
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: "尚未绑定电池",
+                targetDeviceId: targetDeviceId,
+                timestamp: Date()
+            )
+        }
+
+        guard let targetUUID = UUID(uuidString: targetId) else {
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: "模拟档案无需连蓝牙",
+                targetDeviceId: targetId,
+                timestamp: Date()
+            )
+        }
+
+        // 若前台或骑行中正连接着另一块电池，保护活跃会话不强行断开
+        if isConnected,
+           let currentId = targetPeripheral?.identifier,
+           currentId != targetUUID,
+           (isAppInForeground || RidingManager.shared.isRecording) {
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: "正连接其他电池",
+                targetDeviceId: targetId,
+                timestamp: Date()
+            )
+        }
+
+        backgroundDisconnectTask?.cancel()
+        backgroundDisconnectTask = nil
+        scanTimeoutTask?.cancel()
+
+        let requestStart = Date()
+        let alreadyConnectedToTarget = isConnected && (targetPeripheral?.identifier == targetUUID)
+
+        if alreadyConnectedToTarget {
+            if !pageSession.isActivelyReadingBlock {
+                pageSession.startReadingPage()
+            }
+        } else {
+            let savedProfile = BatteryProfileStore.profile(for: targetId)
+            let displayLabel = savedProfile?.displayName ?? boundDeviceName ?? String(targetId.prefix(8))
+            pendingCandidateName = displayLabel
+            pendingCandidateSN = savedProfile?.batterySN
+            pageSession.deviceId = targetId
+            pageSession.deviceName = savedProfile?.bleRawName ?? displayLabel
+            pageSession.batterySN = savedProfile?.batterySN
+            pageSession.currentMemorySnapshot = SharedSnapshotStore.load(for: targetId)
+            lastCompatibilityError = nil
+
+            if let old = targetPeripheral, old.identifier != targetUUID {
+                pageSession.stop()
+                isConnected = false
+                isPollingStarted = false
+                rxCharacteristic = nil
+                centralManager.cancelPeripheralConnection(old)
+            }
+
+            if let known = centralManager.retrievePeripherals(withIdentifiers: [targetUUID]).first {
+                targetPeripheral = known
+                known.delegate = self
+                hasPendingSystemReconnect = true
+                connectionStatusText = "小组件静默同步 \(displayLabel)..."
+                centralManager.connect(known, options: nil)
+            } else {
+                boundDeviceUUIDString = targetId
+                isTargetedReconnectScan = true
+                isScanningList = false
+                connectionStatusText = "小组件后台搜寻 \(displayLabel)..."
+                let scanServices: [CBUUID]? = isAppInForeground ? nil : [Self.serviceUUID]
+                centralManager.scanForPeripherals(
+                    withServices: scanServices,
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+                )
+            }
+        }
+
+        // 3. 等待新快照解码（总预算 4.2s；60B 快帧到达后额外预留最多 0.9s 等待 124B 整页电芯数据）
+        var fastFrameTick: Int? = nil
+        var gotFullPage = false
+
+        for tick in 0..<42 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if lastCompatibilityError != nil { break }
+
+            if let snap = latestSnapshot,
+               snap.deviceId == targetId,
+               snap.timestamp >= requestStart {
+                if snap.cellVoltages != nil {
+                    gotFullPage = true
+                    break
+                }
+                if fastFrameTick == nil {
+                    fastFrameTick = tick
+                } else if tick - (fastFrameTick ?? tick) >= 9 {
+                    break
+                }
+            }
+        }
+
+        let didSync = (latestSnapshot?.deviceId == targetId)
+            && ((latestSnapshot?.timestamp ?? .distantPast) >= requestStart)
+
+        // 4. 后台且非骑行状态下立即断开释放单路蓝牙，杜绝后台悬空耗电
+        if !isAppInForeground && !RidingManager.shared.isRecording {
+            disconnect()
+            lastLog = didSync
+                ? (gotFullPage ? "小组件后台已同步 124B 完整电芯数据并释放蓝牙" : "小组件后台已同步 60B 核心数据并释放蓝牙")
+                : "小组件后台刷新未搜到车辆，已释放蓝牙"
+        }
+
+        if didSync, let snap = latestSnapshot {
+            SharedSnapshotStore.save(snap, makeActive: true, forceReloadWidget: true)
+            return WidgetSilentRefreshOutcome(
+                status: .synced,
+                message: "蓝牙刚同步",
+                targetDeviceId: targetId,
+                timestamp: Date()
+            )
+        } else {
+            return WidgetSilentRefreshOutcome(
+                status: .unreachable,
+                message: "未在车旁",
+                targetDeviceId: targetId,
+                timestamp: Date()
+            )
         }
     }
 

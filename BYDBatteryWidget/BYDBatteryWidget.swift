@@ -3,18 +3,7 @@ import SwiftUI
 import AppIntents
 import ActivityKit
 
-// MARK: - 1. 小组件刷新与多电池选择配置 Intent
-nonisolated struct RefreshBatteryIntent: AppIntent {
-    static var title: LocalizedStringResource { "同步最新电池快照" }
-
-    init() {}
-
-    func perform() async throws -> some IntentResult {
-        WidgetCenter.shared.reloadAllTimelines()
-        return .result()
-    }
-}
-
+// MARK: - 1. 多电池选择配置 Intent（RefreshBatteryIntent 已统一至 FileBatteryShared 跨进程执行）
 nonisolated struct WidgetBatteryEntity: AppEntity, Identifiable, Sendable {
     static var typeDisplayRepresentation: TypeDisplayRepresentation {
         TypeDisplayRepresentation(name: "电池档案")
@@ -84,7 +73,6 @@ nonisolated struct WidgetBatteryEntityQuery: EntityQuery, Sendable {
     }
 }
 
-// 保持默认 MainActor 隔离以兼容 @Parameter 合成存储属性，仅对协议要求标记 nonisolated
 struct SelectBatteryWidgetIntent: WidgetConfigurationIntent {
     nonisolated static var title: LocalizedStringResource { "选择监控电池" }
 
@@ -94,7 +82,7 @@ struct SelectBatteryWidgetIntent: WidgetConfigurationIntent {
     nonisolated init() {}
 }
 
-// MARK: - 2. 时间线实体与多电池 AppIntentTimelineProvider
+// MARK: - 2. 时间线实体与多电池 AppIntentTimelineProvider（支持 90s 蓝牙刷新状态回执自动消退）
 nonisolated struct BatteryTimelineEntry: TimelineEntry {
     let date: Date
     let snapshot: BatterySnapshot?
@@ -103,6 +91,8 @@ nonisolated struct BatteryTimelineEntry: TimelineEntry {
     let prefs: VehiclePreferences
     let freshness: SnapshotFreshness
     let isPinnedBattery: Bool
+    let targetIntentDeviceId: String
+    let syncFeedback: WidgetSilentRefreshOutcome?
 
     var isStale: Bool {
         freshness.isStaleForDisplay
@@ -124,7 +114,9 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
             rideSummary: .sample,
             prefs: prefs,
             freshness: .recent,
-            isPinnedBattery: false
+            isPinnedBattery: false,
+            targetIntentDeviceId: "auto",
+            syncFeedback: nil
         )
     }
 
@@ -147,7 +139,9 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
             rideSummary: ride,
             prefs: resolved.prefs,
             freshness: freshness,
-            isPinnedBattery: resolved.isPinned
+            isPinnedBattery: resolved.isPinned,
+            targetIntentDeviceId: resolved.intentTargetId,
+            syncFeedback: nil
         )
     }
 
@@ -156,6 +150,10 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
         let ride = SharedRideStore.load()
         let selectedId = await MainActor.run { configuration.targetBattery?.id }
         let resolved = resolveTargetSnapshotAndPrefs(selectedId: selectedId)
+        let activeFeedback = WidgetSyncFeedbackStore.loadValid(
+            for: resolved.snapshot?.deviceId ?? selectedId,
+            now: now
+        )
 
         guard let snap = resolved.snapshot else {
             let empty = BatteryTimelineEntry(
@@ -165,9 +163,11 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
                 rideSummary: ride,
                 prefs: resolved.prefs,
                 freshness: .expiredCache,
-                isPinnedBattery: resolved.isPinned
+                isPinnedBattery: resolved.isPinned,
+                targetIntentDeviceId: resolved.intentTargetId,
+                syncFeedback: activeFeedback
             )
-            return Timeline(entries: [empty], policy: .never)
+            return Timeline(entries: [empty], policy: .after(now.addingTimeInterval(900)))
         }
 
         let pred = RangePredictionEngine.predict(
@@ -180,69 +180,66 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
         let age = now.timeIntervalSince(snap.timestamp)
         var entries: [BatteryTimelineEntry] = []
 
+        let makeEntry: (Date, SnapshotFreshness, WidgetSilentRefreshOutcome?) -> BatteryTimelineEntry = { dt, fresh, fb in
+            BatteryTimelineEntry(
+                date: dt,
+                snapshot: snap,
+                prediction: pred,
+                rideSummary: ride,
+                prefs: resolved.prefs,
+                freshness: fresh,
+                isPinnedBattery: resolved.isPinned,
+                targetIntentDeviceId: resolved.intentTargetId,
+                syncFeedback: fb
+            )
+        }
+
         if age < staleThreshold {
             let currentFreshness: SnapshotFreshness = age < 300 ? .recent : .warmCache
-            entries.append(BatteryTimelineEntry(
-                date: now,
-                snapshot: snap,
-                prediction: pred,
-                rideSummary: ride,
-                prefs: resolved.prefs,
-                freshness: currentFreshness,
-                isPinnedBattery: resolved.isPinned
-            ))
+            entries.append(makeEntry(now, currentFreshness, activeFeedback))
+
             let offlineDate = snap.timestamp.addingTimeInterval(staleThreshold)
-            entries.append(BatteryTimelineEntry(
-                date: offlineDate,
-                snapshot: snap,
-                prediction: pred,
-                rideSummary: ride,
-                prefs: resolved.prefs,
-                freshness: .offlineCache,
-                isPinnedBattery: resolved.isPinned
-            ))
-            let nextReload = offlineDate.addingTimeInterval(1800)
-            return Timeline(entries: entries, policy: .after(nextReload))
+            if let fb = activeFeedback {
+                let clearDate = fb.timestamp.addingTimeInterval(WidgetSyncFeedbackStore.ttlSeconds)
+                if clearDate > now && clearDate < offlineDate {
+                    let midFresh: SnapshotFreshness = clearDate.timeIntervalSince(snap.timestamp) < 300 ? .recent : .warmCache
+                    entries.append(makeEntry(clearDate, midFresh, nil))
+                }
+            }
+
+            entries.append(makeEntry(offlineDate, .offlineCache, nil))
+            return Timeline(entries: entries, policy: .after(offlineDate.addingTimeInterval(1800)))
         } else if age < expiredThreshold {
-            entries.append(BatteryTimelineEntry(
-                date: now,
-                snapshot: snap,
-                prediction: pred,
-                rideSummary: ride,
-                prefs: resolved.prefs,
-                freshness: .offlineCache,
-                isPinnedBattery: resolved.isPinned
-            ))
+            entries.append(makeEntry(now, .offlineCache, activeFeedback))
+
+            if let fb = activeFeedback {
+                let clearDate = fb.timestamp.addingTimeInterval(WidgetSyncFeedbackStore.ttlSeconds)
+                if clearDate > now {
+                    entries.append(makeEntry(clearDate, .offlineCache, nil))
+                }
+            }
+
             let expiredDate = snap.timestamp.addingTimeInterval(expiredThreshold)
             if expiredDate.timeIntervalSince(now) <= 3600 * 6 {
-                entries.append(BatteryTimelineEntry(
-                    date: expiredDate,
-                    snapshot: snap,
-                    prediction: pred,
-                    rideSummary: ride,
-                    prefs: resolved.prefs,
-                    freshness: .expiredCache,
-                    isPinnedBattery: resolved.isPinned
-                ))
+                entries.append(makeEntry(expiredDate, .expiredCache, nil))
             }
             return Timeline(entries: entries, policy: .after(now.addingTimeInterval(1800)))
         } else {
-            let expiredEntry = BatteryTimelineEntry(
-                date: now,
-                snapshot: snap,
-                prediction: pred,
-                rideSummary: ride,
-                prefs: resolved.prefs,
-                freshness: .expiredCache,
-                isPinnedBattery: resolved.isPinned
-            )
-            return Timeline(entries: [expiredEntry], policy: .after(now.addingTimeInterval(3600)))
+            entries.append(makeEntry(now, .expiredCache, activeFeedback))
+            if let fb = activeFeedback {
+                let clearDate = fb.timestamp.addingTimeInterval(WidgetSyncFeedbackStore.ttlSeconds)
+                if clearDate > now {
+                    entries.append(makeEntry(clearDate, .expiredCache, nil))
+                }
+            }
+            return Timeline(entries: entries, policy: .after(now.addingTimeInterval(3600)))
         }
     }
 
-    private func resolveTargetSnapshotAndPrefs(selectedId: String?) -> (snapshot: BatterySnapshot?, prefs: VehiclePreferences, care: LiFePO4CareState?, isPinned: Bool) {
+    private func resolveTargetSnapshotAndPrefs(selectedId: String?) -> (snapshot: BatterySnapshot?, prefs: VehiclePreferences, care: LiFePO4CareState?, isPinned: Bool, intentTargetId: String) {
         let basePrefs = VehiclePreferencesStore.load()
-        let isPinned = (selectedId != nil && selectedId != "auto")
+        let isPinned = (selectedId != nil && selectedId != "auto" && !(selectedId?.isEmpty ?? true))
+        let intentTargetId = isPinned ? (selectedId ?? "auto") : "auto"
 
         let targetSnap: BatterySnapshot? = {
             if isPinned, let specific = SharedSnapshotStore.load(for: selectedId) {
@@ -252,16 +249,17 @@ nonisolated struct BatteryTimelineProvider: AppIntentTimelineProvider {
         }()
 
         if let snap = targetSnap, let profile = BatteryProfileStore.profile(for: snap.deviceId) {
-            return (snap, profile.effectivePreferences(base: basePrefs), profile.careState, isPinned)
+            return (snap, profile.effectivePreferences(base: basePrefs), profile.careState, isPinned, intentTargetId)
         }
-        return (targetSnap, basePrefs, LiFePO4CareStore.load(), isPinned)
+        return (targetSnap, basePrefs, LiFePO4CareStore.load(), isPinned, intentTargetId)
     }
 }
 
-// MARK: - 3. 视觉辅助与渐变圆环（缺失 SOC 显示 --% 诚实占位，支持 VoiceOver 朗读）
+// MARK: - 3. 视觉系统、圆环与交互式右上角刷新组件
 enum WidgetVisual {
-    static let emerald = Color(red: 0.07, green: 0.72, blue: 0.48)
-    static let chargeBlue = Color(red: 0.14, green: 0.58, blue: 0.96)
+    static let emerald = Color(red: 0.06, green: 0.70, blue: 0.46)
+    static let emeraldEnd = Color(red: 0.04, green: 0.56, blue: 0.50)
+    static let chargeBlue = Color(red: 0.12, green: 0.56, blue: 0.96)
 
     static func accent(for snap: BatterySnapshot?, prefs: VehiclePreferences, isStale: Bool) -> Color {
         guard let snap = snap else { return emerald }
@@ -273,17 +271,29 @@ enum WidgetVisual {
 }
 
 struct WidgetCardBackground: View {
+    @Environment(\.widgetFamily) private var family
     let entry: BatteryTimelineEntry
 
     var body: some View {
-        let tint = WidgetVisual.accent(for: entry.snapshot, prefs: entry.prefs, isStale: entry.isStale)
-        ZStack {
-            Color(.systemBackground)
-            LinearGradient(
-                colors: [tint.opacity(entry.isStale ? 0.06 : 0.14), Color.clear],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+        switch family {
+        case .accessoryCircular:
+            AccessoryWidgetBackground()
+        case .accessoryRectangular, .accessoryInline:
+            Color.clear
+        default:
+            let tint = WidgetVisual.accent(for: entry.snapshot, prefs: entry.prefs, isStale: entry.isStale)
+            ZStack {
+                Color(.systemBackground)
+                LinearGradient(
+                    colors: [
+                        tint.opacity(entry.isStale ? 0.07 : 0.16),
+                        tint.opacity(0.02),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
         }
     }
 }
@@ -302,15 +312,19 @@ struct BatterySOCRing: View {
 
         ZStack {
             Circle()
-                .stroke(accent.opacity(0.16), lineWidth: lineWidth)
+                .stroke(accent.opacity(0.15), lineWidth: lineWidth)
             if ringProgress > 0 {
                 Circle()
                     .trim(from: 0, to: ringProgress)
                     .stroke(
-                        AngularGradient(colors: [accent.opacity(0.8), accent], center: .center),
+                        AngularGradient(
+                            colors: [accent.opacity(0.78), accent],
+                            center: .center
+                        ),
                         style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
+                    .widgetAccentable()
             }
 
             VStack(spacing: 0) {
@@ -319,15 +333,19 @@ struct BatterySOCRing: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(accent)
                 }
-                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 0.5) {
                     Text(soc.map { String(format: "%.0f", $0) } ?? "--")
                         .font(.system(.title3, design: .rounded, weight: .heavy))
                         .monospacedDigit()
+                        .minimumScaleFactor(0.75)
+                        .lineLimit(1)
                     Text("%")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
             }
+            .padding(.horizontal, 4)
+            .invalidatableContent()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
@@ -336,6 +354,7 @@ struct BatterySOCRing: View {
     }
 }
 
+// MARK: - 4. 小组件多尺寸主视图（桌面 Bento 布局 + 锁屏紧凑插件）
 struct BYDBatteryWidgetEntryView: View {
     @Environment(\.widgetFamily) var family
     let entry: BatteryTimelineEntry
@@ -346,31 +365,147 @@ struct BYDBatteryWidgetEntryView: View {
             switch family {
             case .systemSmall:
                 smallView(snap, pred: pred, ride: entry.rideSummary)
+                    .padding(12.5)
             case .systemMedium:
                 mediumView(snap, pred: pred, ride: entry.rideSummary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
             case .accessoryCircular:
                 lockCircularView(snap)
             case .accessoryRectangular:
                 lockRectangularView(snap, pred: pred, ride: entry.rideSummary)
+                    .padding(.horizontal, 2)
             default:
                 largeView(snap, pred: pred, ride: entry.rideSummary)
+                    .padding(14)
             }
         } else {
-            emptyWidgetView
+            switch family {
+            case .accessoryCircular:
+                lockCircularEmptyView
+            case .accessoryRectangular:
+                lockRectangularEmptyView
+                    .padding(.horizontal, 2)
+            default:
+                emptyWidgetView
+                    .padding(14)
+            }
+        }
+    }
+
+    // MARK: - 状态指示圆点与 90s 静默蓝牙回执徽标
+    private func statusDotColor(for snap: BatterySnapshot) -> Color {
+        if let fb = entry.syncFeedback {
+            return fb.status == .synced ? .green : .orange
+        }
+        if entry.freshness == .expiredCache { return .red }
+        return entry.isStale ? .orange : .green
+    }
+
+    private func statusBadgeInfo(for snap: BatterySnapshot, accent: Color) -> (text: String, color: Color) {
+        if let fb = entry.syncFeedback {
+            if fb.status == .synced {
+                return (fb.message, WidgetVisual.emerald)
+            } else {
+                return (fb.message, .orange)
+            }
+        }
+        if entry.freshness == .expiredCache {
+            return ("缓存超24h", .red)
+        }
+        let c: Color = entry.isStale ? .orange : accent
+        return (entry.freshness.badgeText, c)
+    }
+
+    // 右上角圆形蓝牙静默刷新按钮（视觉 28x28，实际归档触控热区外扩至 42x34 防误触背景）
+    private func widgetCircleRefreshButton(accent: Color) -> some View {
+        Button(intent: RefreshBatteryIntent(targetDeviceId: entry.targetIntentDeviceId)) {
+            ZStack(alignment: .trailing) {
+                Color.clear
+                    .frame(width: 42, height: 34)
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.16))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("后台蓝牙静默刷新电池数据")
+    }
+
+    // 右上角胶囊蓝牙静默刷新按钮（外扩透明触控区至 33pt 高度，避免拇指点偏打开主 App）
+    private func widgetCapsuleRefreshButton(title: String, accent: Color) -> some View {
+        Button(intent: RefreshBatteryIntent(targetDeviceId: entry.targetIntentDeviceId)) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text(title)
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+            }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
+            .background(accent.opacity(0.15), in: Capsule())
+            .padding(.vertical, 3)
+            .padding(.leading, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("后台蓝牙静默刷新电池数据")
+    }
+
+    // MARK: - 空数据视图
+    private var lockCircularEmptyView: some View {
+        Gauge(value: 0, in: 0...100) {
+            Image(systemName: "bolt.batteryblock.fill")
+        } currentValueLabel: {
+            Text("--%")
+                .font(.system(.caption, design: .rounded, weight: .bold))
+        }
+        .gaugeStyle(.accessoryCircular)
+    }
+
+    private var lockRectangularEmptyView: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.batteryblock.fill")
+                    .font(.caption2)
+                Text(entry.prefs.vehicleNickname)
+                    .font(.system(.headline, design: .rounded, weight: .bold))
+                    .lineLimit(1)
+            }
+            Text("打开 App 同步电池状态")
+                .font(.system(.caption, design: .rounded, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 
     private var emptyWidgetView: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             Image(systemName: "bolt.batteryblock.fill")
-                .font(.largeTitle)
+                .font(.title2)
                 .foregroundStyle(WidgetVisual.emerald)
-            Text("打开 App 连接电池")
-                .font(.system(.caption, design: .rounded, weight: .semibold))
-                .foregroundStyle(.secondary)
+            Text("尚未同步电池快照")
+                .font(.system(.caption, design: .rounded, weight: .bold))
+            if !SharedSnapshotStore.isAppGroupActive {
+                Text("当前签名未开启 App Groups 共享")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+            } else {
+                widgetCapsuleRefreshButton(title: "尝试蓝牙同步", accent: WidgetVisual.emerald)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - 锁屏圆形与矩形组件
     private func lockCircularView(_ snap: BatterySnapshot) -> some View {
         let validSOC = snap.validSOCExact
         let gaugeVal = min(max(validSOC ?? 0, 0), 100)
@@ -409,214 +544,425 @@ struct BYDBatteryWidgetEntryView: View {
         }
     }
 
+    // MARK: - 小号桌面组件 (systemSmall)：右上角直刷 + 双列英雄参数 + 底部状态胶囊条
     private func smallView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
-        let dotColor: Color = entry.freshness == .expiredCache ? .red : (entry.isStale ? .orange : .green)
+        let dotColor = statusDotColor(for: snap)
 
-        return VStack(alignment: .leading, spacing: 7) {
+        let liveSubMetric: String = {
+            if !entry.isStale && snap.currentAmps > 0.25 {
+                return String(format: "+%.0fW 充电", snap.powerWatts)
+            } else if !entry.isStale && snap.currentAmps < -0.25 {
+                return String(format: "-%.0fW 输出", snap.powerWatts)
+            }
+            return String(format: "%.1fV", snap.totalVoltage)
+        }()
+
+        let footerStatusColor: Color = {
+            if let fb = entry.syncFeedback {
+                return fb.status == .synced ? WidgetVisual.emerald : .orange
+            }
+            return entry.freshness == .expiredCache ? .red : .secondary
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 1. 顶栏：圆点 + 昵称 + 右上角静默蓝牙刷新圆钮
             HStack(spacing: 4) {
                 Circle()
                     .fill(dotColor)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 6.5, height: 6.5)
                 Text(snap.displayTitle(prefs: entry.prefs))
-                    .font(.system(.caption, design: .rounded, weight: .bold))
+                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
                     .lineLimit(1)
                 if entry.isPinnedBattery {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 8))
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                if let outTemp = ride?.outdoorTempC {
-                    Text(String(format: "%.0f°", outTemp))
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundStyle(.orange)
-                }
+                Spacer(minLength: 4)
+                widgetCircleRefreshButton(accent: accent)
             }
 
-            HStack(spacing: 10) {
+            Spacer(minLength: 4)
+
+            // 2. 中部主视觉：SOC 渐变环 + 续航与电压
+            HStack(spacing: 9) {
                 BatterySOCRing(
                     soc: snap.validSOCExact,
                     accent: accent,
                     isCharging: snap.currentAmps > 0.25 && !entry.isStale,
-                    lineWidth: 7.5
+                    lineWidth: 6.5
                 )
-                .frame(width: 55, height: 55)
+                .frame(width: 52, height: 52)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 1.5) {
                         Text("\(pred.expectedKm)")
-                            .font(.system(.title3, design: .rounded, weight: .heavy))
+                            .font(.system(size: 23, weight: .heavy, design: .rounded))
                             .monospacedDigit()
+                            .minimumScaleFactor(0.72)
+                            .lineLimit(1)
+                            .invalidatableContent()
                         Text("km")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
                             .foregroundStyle(.secondary)
                     }
-                    Text("\(pred.conservativeKm)~\(pred.ecoKm)km")
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    Text("\(pred.conservativeKm)~\(pred.ecoKm) km")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
-                    Text(String(format: "%.1fV", snap.totalVoltage))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    Text(liveSubMetric)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(accent)
+                        .lineLimit(1)
                 }
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
 
-            HStack {
-                Text(entry.freshness == .expiredCache ? "缓存超24h" : "\(snap.timestamp, style: .relative)前")
-                    .font(.system(size: 9, weight: entry.freshness == .expiredCache ? .bold : .regular))
-                    .foregroundStyle(entry.freshness == .expiredCache ? .orange : .secondary)
-                    .lineLimit(1)
-                Spacer()
-                Button(intent: RefreshBatteryIntent()) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .bold))
+            // 3. 底部状态胶囊栏：同步回执/相对时间 + 温度
+            HStack(spacing: 4) {
+                Group {
+                    if let fb = entry.syncFeedback {
+                        Text(fb.message)
+                    } else if entry.freshness == .expiredCache {
+                        Text("缓存超24h")
+                    } else {
+                        Text("\(snap.timestamp, style: .relative)前")
+                    }
+                }
+                .font(.system(size: 9.5, weight: entry.syncFeedback != nil ? .bold : .medium, design: .rounded))
+                .foregroundStyle(footerStatusColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                Spacer(minLength: 2)
+                if let outTemp = ride?.outdoorTempC {
+                    Text(String(format: "外%.0f°", outTemp))
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(String(format: "芯%.0f°C", snap.cellTempC))
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("刷新电池小组件")
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
+    // MARK: - 中号桌面组件 (systemMedium)：全宽顶栏 + 左环右 2x2 Bento 仪表卡
     private func mediumView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
-        let badgeColor: Color = entry.freshness == .expiredCache ? .orange : (entry.isStale ? .secondary : accent)
+        let dotColor = statusDotColor(for: snap)
+        let badge = statusBadgeInfo(for: snap, accent: accent)
+        let isActivelyCharging = snap.currentAmps > 0.25 && !entry.isStale
 
-        let fourthCellTitle = pred.commuteDistanceKm >= 1.0 ? "通勤往返评估" : "累计总里程"
-        let fourthCellValue: String = {
+        let secondTileTitle = isActivelyCharging ? "充电功率 / 总压" : "总压 / 剩余能量"
+        let secondTileValue = isActivelyCharging
+            ? String(format: "%.0fW · %.1fV", snap.powerWatts, snap.totalVoltage)
+            : String(format: "%.1fV · %.0fWh", snap.totalVoltage, snap.remainingEnergyWh)
+
+        let fourthTileTitle = pred.commuteDistanceKm >= 1.0 ? String(format: "往返 %.0fkm 评估", pred.commuteDistanceKm) : "电芯最大压差"
+        let fourthTileValue: String = {
             if pred.commuteDistanceKm >= 1.0 {
                 if let rem = pred.estimatedAfterCommuteSOC, pred.isCommuteSufficient {
                     return String(format: "返程余 %.0f%%", rem)
                 }
-                return "电量需补能"
+                return "建议先充电"
             }
-            return String(format: "%.0f km", ride?.totalOdometerKm ?? 0)
+            return snap.cellDeltaMV.map { "\($0) mV" } ?? "--"
         }()
+        let fourthTileTint: Color = pred.commuteDistanceKm >= 1.0
+            ? (pred.isCommuteSufficient ? WidgetVisual.emerald : .orange)
+            : .teal
 
-        return HStack(spacing: 14) {
-            VStack(spacing: 6) {
-                BatterySOCRing(
-                    soc: snap.validSOCExact,
-                    accent: accent,
-                    isCharging: snap.currentAmps > 0.25 && !entry.isStale,
-                    lineWidth: 8.5
-                )
-                .frame(width: 68, height: 68)
-
-                Text(entry.isStale ? entry.freshness.badgeText : snap.friendlyStateText)
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .foregroundStyle(entry.isStale ? .orange : accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background((entry.isStale ? Color.orange : accent).opacity(0.14), in: Capsule())
-
-                Text("\(snap.timestamp, style: .relative)前")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 8) {
+            // 1. 全宽顶栏：昵称不再被截断，右上角提供易点的“刷新”胶囊按钮
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                Text(snap.displayTitle(prefs: entry.prefs))
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
                     .lineLimit(1)
-            }
-            .frame(width: 92)
+                if entry.isPinnedBattery {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(.secondary)
+                }
+                Text(badge.text)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(badge.color)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(badge.color.opacity(0.14), in: Capsule())
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 5) {
-                    Text(snap.displayTitle(prefs: entry.prefs))
-                        .font(.system(.subheadline, design: .rounded, weight: .bold))
+                if entry.freshness != .expiredCache {
+                    Text("\(snap.timestamp, style: .relative)前")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if entry.isPinnedBattery {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(entry.freshness.badgeText)
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(badgeColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(badgeColor.opacity(0.14), in: Capsule())
-                    Spacer()
-                    if let outTemp = ride?.outdoorTempC {
-                        HStack(spacing: 2) {
-                            Image(systemName: "sun.max.fill")
-                                .font(.system(size: 9))
-                            Text(String(format: "%.0f°C", outTemp))
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
-                        }
-                        .foregroundStyle(.orange)
-                    }
-                    Button(intent: RefreshBatteryIntent()) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("刷新电池小组件")
                 }
 
-                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                Spacer(minLength: 4)
+                widgetCapsuleRefreshButton(title: "刷新", accent: accent)
+            }
+
+            // 2. 主体：左侧电量圆环 + 右侧 2x2 Bento 指标网格
+            HStack(spacing: 12) {
+                VStack(spacing: 6) {
+                    BatterySOCRing(
+                        soc: snap.validSOCExact,
+                        accent: accent,
+                        isCharging: isActivelyCharging,
+                        lineWidth: 7.2
+                    )
+                    .frame(width: 58, height: 58)
+
+                    Text(entry.isStale ? "离线缓存" : snap.chargeStateText)
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(entry.isStale ? .secondary : accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background((entry.isStale ? Color.secondary : accent).opacity(0.13), in: Capsule())
+                }
+                .frame(width: 74)
+
+                Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 6) {
                     GridRow {
-                        tintedPillCell(icon: "road.lanes", tint: accent, title: "续航 (\(pred.conservativeKm)~\(pred.ecoKm))", value: "约 \(pred.expectedKm) km")
-                        tintedPillCell(icon: "bolt.fill", tint: .blue, title: "总压 / 剩余能量", value: String(format: "%.1fV·%.0fWh", snap.totalVoltage, snap.remainingEnergyWh))
+                        bentoTile(
+                            icon: "road.lanes",
+                            tint: accent,
+                            title: "续航 (\(pred.conservativeKm)~\(pred.ecoKm)km)",
+                            value: "约 \(pred.expectedKm) km"
+                        )
+                        bentoTile(
+                            icon: "bolt.fill",
+                            tint: .blue,
+                            title: secondTileTitle,
+                            value: secondTileValue
+                        )
                     }
                     GridRow {
-                        tintedPillCell(icon: "thermometer.medium", tint: .orange, title: "电芯 / 室外", value: String(format: "%.0f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--"))
-                        tintedPillCell(icon: "checkmark.circle.fill", tint: pred.isCommuteSufficient ? WidgetVisual.emerald : .orange, title: fourthCellTitle, value: fourthCellValue)
+                        bentoTile(
+                            icon: "thermometer.medium",
+                            tint: .orange,
+                            title: "电芯 / 室外温度",
+                            value: String(format: "%.1f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--")
+                        )
+                        bentoTile(
+                            icon: pred.commuteDistanceKm >= 1.0 ? "checkmark.circle.fill" : "waveform.path.ecg",
+                            tint: fourthTileTint,
+                            title: fourthTileTitle,
+                            value: fourthTileValue
+                        )
                     }
                 }
             }
         }
     }
 
+    // MARK: - 大号桌面组件 (systemLarge)：专属四层全景看板（顶栏 + 英雄决策卡 + 3x2 电学矩阵 + 15串均衡谱）
     private func largeView(_ snap: BatterySnapshot, pred: RangePredictionResult, ride: RideWidgetSummary?) -> some View {
         let accent = WidgetVisual.accent(for: snap, prefs: entry.prefs, isStale: entry.isStale)
+        let dotColor = statusDotColor(for: snap)
+        let badge = statusBadgeInfo(for: snap, accent: accent)
         let safeRatedAh = snap.effectiveRatedAh
-        let cycleValueText = snap.cycleCount.map { "\($0) 次" } ?? "--"
+        let isActivelyCharging = snap.currentAmps > 0.25 && !entry.isStale
 
-        return VStack(alignment: .leading, spacing: 10) {
-            mediumView(snap, pred: pred, ride: ride)
+        let powerDisplay: String = {
+            if abs(snap.currentAmps) <= 0.25 {
+                return String(format: "%.0fW (静置)", snap.powerWatts)
+            }
+            return String(format: "%.0fW (%+.1fA)", snap.powerWatts, snap.currentAmps)
+        }()
 
-            Divider().opacity(0.5)
+        let cycleAndHealthText: String = {
+            if snap.hasHardwareFault { return "故障告警" }
+            if let cyc = snap.cycleCount { return "\(cyc)次 · 正常" }
+            return "保护板正常"
+        }()
 
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+        let commuteBadgeText: String = {
+            if pred.commuteDistanceKm >= 1.0 {
+                if let rem = pred.estimatedAfterCommuteSOC, pred.isCommuteSufficient {
+                    return String(format: "往返%.0fkm 余%.0f%%", pred.commuteDistanceKm, rem)
+                }
+                return String(format: "往返%.0fkm 需补电", pred.commuteDistanceKm)
+            }
+            return "\(pred.confidenceLevel.rawValue)可信度模型"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // 1. 顶栏
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7.5, height: 7.5)
+                Text(snap.displayTitle(prefs: entry.prefs))
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                if entry.isPinnedBattery {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                Text(badge.text)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(badge.color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(badge.color.opacity(0.14), in: Capsule())
+
+                Text("\(snap.timestamp, style: .relative)前")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+                widgetCapsuleRefreshButton(title: "蓝牙刷新", accent: accent)
+            }
+
+            // 2. 着色英雄决策横幅卡片
+            HStack(spacing: 12) {
+                BatterySOCRing(
+                    soc: snap.validSOCExact,
+                    accent: accent,
+                    isCharging: isActivelyCharging,
+                    lineWidth: 7.0
+                )
+                .frame(width: 56, height: 56)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.isStale ? "上次停车记录" : snap.friendlyStateText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text("预计")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("\(pred.expectedKm)")
+                            .font(.system(size: 25, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                            .invalidatableContent()
+                        Text("km")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("区间 \(pred.conservativeKm) ~ \(pred.ecoKm) km（保守~省电）")
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(commuteBadgeText)
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(pred.isCommuteSufficient ? accent : .orange)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3)
+                        .background((pred.isCommuteSufficient ? accent : Color.orange).opacity(0.14), in: Capsule())
+
+                    Text(String(format: "%.0f Wh 余能", snap.remainingEnergyWh))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+
+                    Text(String(format: "%.2f / %.0f Ah", max(0, snap.remainingAh), safeRatedAh))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(accent.opacity(0.075))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(accent.opacity(0.16), lineWidth: 0.8)
+            )
+
+            // 3. 3x2 核心电学 Bento 矩阵
+            Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 6.5) {
                 GridRow {
-                    tintedPillCell(icon: "battery.100", tint: accent, title: "剩余容量", value: String(format: "%.2f / %.0fAh", max(0, snap.remainingAh), safeRatedAh))
-                    tintedPillCell(icon: "waveform.path.ecg", tint: .teal, title: "电芯压差", value: snap.cellDeltaMV.map { "\($0) mV" } ?? "--")
-                    tintedPillCell(icon: "checkmark.shield.fill", tint: snap.hasHardwareFault ? .red : .green, title: "保护板状态", value: snap.hasHardwareFault ? "故障告警" : "健康正常")
+                    bentoTile(
+                        icon: "bolt.circle.fill",
+                        tint: .blue,
+                        title: "电池总压",
+                        value: String(format: "%.2f V", snap.totalVoltage)
+                    )
+                    bentoTile(
+                        icon: "gauge.with.dots.needle.67percent",
+                        tint: snap.currentAmps < -0.25 ? .orange : WidgetVisual.chargeBlue,
+                        title: "实时功率",
+                        value: powerDisplay
+                    )
+                    bentoTile(
+                        icon: "thermometer.medium",
+                        tint: .orange,
+                        title: "电芯 / 室外",
+                        value: String(format: "%.1f° / %@", snap.cellTempC, ride?.outdoorTempC.map { String(format: "%.0f°C", $0) } ?? "--")
+                    )
                 }
                 GridRow {
-                    tintedPillCell(icon: "gauge.with.dots.needle.50percent", tint: .indigo, title: "能耗基准", value: String(format: "%.1f Wh/km", pred.basisWhPerKm))
-                    tintedPillCell(icon: "sparkles", tint: .cyan, title: "续航可信度", value: "\(pred.confidenceLevel.rawValue)可信度")
-                    tintedPillCell(icon: "arrow.triangle.2.circlepath", tint: .purple, title: "BMS循环", value: cycleValueText)
+                    bentoTile(
+                        icon: "waveform.path.ecg",
+                        tint: .teal,
+                        title: "单串压差",
+                        value: snap.cellDeltaMV.map { "\($0) mV" } ?? "--"
+                    )
+                    bentoTile(
+                        icon: "sparkles",
+                        tint: .indigo,
+                        title: "能耗基准",
+                        value: String(format: "%.1f Wh/km", pred.basisWhPerKm)
+                    )
+                    bentoTile(
+                        icon: snap.hasHardwareFault ? "exclamationmark.triangle.fill" : "checkmark.shield.fill",
+                        tint: snap.hasHardwareFault ? .red : .green,
+                        title: "循环 / 保护板",
+                        value: cycleAndHealthText
+                    )
                 }
             }
 
+            // 4. 15 串磷酸铁锂均衡谱（支持弱势掉队电芯自动标红预警）
             if let cells = snap.cellVoltages?.compactMap({ $0 }), !cells.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                let minV = cells.min() ?? 3.20
+                let maxV = cells.max() ?? 3.35
+                let minBase = minV - 0.015
+                let span = max(maxV - minBase, 0.03)
+
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text("\(snap.effectiveCellCount) 串锂电芯均衡谱")
-                            .font(.system(size: 9, weight: .semibold))
+                        Text("\(snap.effectiveCellCount) 串磷酸铁锂均衡谱")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if let minV = cells.min(), let maxV = cells.max() {
-                            Text(String(format: "%.3fV ~ %.3fV", minV, maxV))
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text(String(format: "%.3fV ~ %.3fV", minV, maxV))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
                     }
 
-                    HStack(alignment: .bottom, spacing: 4) {
-                        let minBase = (cells.min() ?? 3.20) - 0.015
-                        let span = max((cells.max() ?? 3.35) - minBase, 0.03)
+                    HStack(alignment: .bottom, spacing: 3.5) {
                         ForEach(Array(cells.enumerated()), id: \.offset) { idx, v in
-                            let ratio = min(max((v - minBase) / span, 0.28), 1.0)
+                            let ratio = min(max((v - minBase) / span, 0.26), 1.0)
+                            let isWeakCell = (maxV - minV >= 0.030) && abs(v - minV) < 0.0005
+                            let barColor: Color = isWeakCell ? .red : accent.opacity(entry.isStale ? 0.52 : 0.88)
+
                             VStack(spacing: 2) {
                                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                    .fill(accent.opacity(entry.isStale ? 0.45 : 0.88))
+                                    .fill(barColor)
                                     .frame(height: 22 * ratio)
                                 Text("\(idx + 1)")
-                                    .font(.system(size: 7, weight: .medium, design: .rounded))
-                                    .foregroundStyle(.tertiary)
+                                    .font(.system(size: 7.5, weight: isWeakCell ? .heavy : .medium, design: .rounded))
+                                    .foregroundStyle(isWeakCell ? .red : .secondary)
                             }
                             .frame(maxWidth: .infinity, alignment: .bottom)
                         }
@@ -625,35 +971,59 @@ struct BYDBatteryWidgetEntryView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color.primary.opacity(0.042), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.05), lineWidth: 0.6)
+                )
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(snap.effectiveCellCount)串电芯均衡柱状图，压差 \(snap.cellDeltaMV ?? 0) 毫伏")
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "chart.bar.xaxis")
+                        .font(.caption)
+                        .foregroundStyle(accent)
+                    Text("靠近车辆点击右上角「蓝牙刷新」，即可同步 \(snap.effectiveCellCount) 串电芯电压谱")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
+
             Spacer(minLength: 0)
         }
     }
 
-    private func tintedPillCell(icon: String, tint: Color, title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 3) {
+    private func bentoTile(icon: String, tint: Color, title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            HStack(spacing: 3.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(tint)
                 Text(title)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Text(value)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .font(.system(size: 11.5, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
+                .invalidatableContent()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.038), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 5.5)
+        .background(Color.primary.opacity(0.042), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.045), lineWidth: 0.6)
+        )
         .accessibilityElement(children: .combine)
     }
 }
@@ -674,7 +1044,7 @@ struct BYDBatteryWidget: Widget {
                 }
         }
         .configurationDisplayName("比亚迪智能电池管家")
-        .description("支持多电池选择（长按编辑可锁定某块电池），展示电量、EWMA 续航区间与新鲜度。")
+        .description("支持右上角后台蓝牙静默刷新与多电池锁定，实时掌控电量、EWMA 续航与 15 串电芯均衡。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -682,10 +1052,11 @@ struct BYDBatteryWidget: Widget {
             .accessoryCircular,
             .accessoryRectangular
         ])
+        .contentMarginsDisabled()
     }
 }
 
-// MARK: - 4. 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
+// MARK: - 5. 离线推算版充电灵动岛与锁屏实时活动 (Live Activity)
 struct BYDChargingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ChargingActivityAttributes.self) { context in
@@ -757,8 +1128,8 @@ struct BYDChargingLiveActivity: Widget {
                                 .foregroundStyle(.secondary)
                             Text(timerInterval: state.anchorDate...safeEnd, countsDown: true)
                                 .font(.system(.headline, design: .rounded, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(.cyan)
+                                .monospacedDigit()
+                                .foregroundStyle(.cyan)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {
