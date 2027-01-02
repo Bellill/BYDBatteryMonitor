@@ -990,10 +990,21 @@ nonisolated enum YadiCalibratedDecoder {
         let remainingAh = Double(rawRemainingmAh) / 1000.0
         let ratedAh     = Double(rawRatedmAh) / 1000.0
 
-        // 7. 硬件故障状态位 (offset 4..<12)
+        // 7. 硬件故障状态位 (offset 4..<12)：区分实车正常运行标志位与真实硬件保护故障
         let faultBytes = Array(bytes[4..<12])
-        let hasFault = faultBytes.contains { $0 != 0 }
-        let rawFaultHex: String? = hasFault ? faultBytes.map { String(format: "%02X", $0) }.joined() : nil
+        let anyRawBit = faultBytes.contains { $0 != 0 }
+        let rawFaultHex: String? = anyRawBit ? faultBytes.map { String(format: "%02X", $0) }.joined() : nil
+
+        var effectiveFaultBytes = faultBytes
+        // 实车校准 1: byte[10] (index 6) bit 0x01 为放电运行/满把输出工况位 (0x0000000000000100)
+        if (-15.0...60.0).contains(cellTempC), (minCellV ?? 3.0) >= 2.65, totalVoltage >= 40.0 {
+            effectiveFaultBytes[6] &= ~UInt8(0x01)
+        }
+        // 实车校准 2: byte[6] (index 2) bit 0x10 为 100% 满充截止/均衡状态位 (0x0000100000000000)
+        if ((socExact ?? 0.0) >= 98.0 || totalVoltage >= 49.8), (maxCellV ?? 3.60) < 3.72 {
+            effectiveFaultBytes[2] &= ~UInt8(0x10)
+        }
+        let hasFault = effectiveFaultBytes.contains { $0 != 0 }
 
         // 8. 跨电池快照严格隔离 + 124B 整页电芯与循环次数解码
         let sameDevicePrev = (previousSnapshot?.deviceId == deviceId) ? previousSnapshot : nil

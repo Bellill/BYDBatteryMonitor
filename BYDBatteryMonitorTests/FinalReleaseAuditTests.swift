@@ -62,4 +62,32 @@ final class FinalReleaseAuditTests: XCTestCase {
         XCTAssertEqual(cur.tab, 3)
         XCTAssertNil(PageSwipeCoordinator.nextDestination(forward: true, tab: 3, healthSub: 2, rideSub: 1))
     }
+    func testRealVehicleOperationalStatusBitsAreNotMisclassifiedAsFaults() {
+        // 1) 实车 -24.76A 大电流放电 byte[10]=0x01 (0000000000000100) -> 不应报硬件故障
+        var dischargePage = F403PacketFixture.makeStandard124Page()
+        F403PacketFixture.writeU16LE(4603, into: &dischargePage, at: 20)
+        F403PacketFixture.writeI16LE(-2476, into: &dischargePage, at: 24)
+        F403PacketFixture.writeU16LE(274, into: &dischargePage, at: 48)
+        dischargePage[10] = 0x01
+        let dischargeSnap = YadiCalibratedDecoder.decode(bytes: dischargePage, deviceId: "REAL-BYD", deviceName: "小毛驴")
+        XCTAssertNotNil(dischargeSnap)
+        XCTAssertEqual(dischargeSnap?.rawFaultHex, "0000000000000100")
+        XCTAssertEqual(dischargeSnap?.hasHardwareFault, false)
+
+        // 2) 实车 100% 满电截止 byte[6]=0x10 (0000100000000000) -> 不应报硬件故障
+        var fullPage = F403PacketFixture.makeStandard124Page()
+        F403PacketFixture.writeU16LE(5024, into: &fullPage, at: 20)
+        F403PacketFixture.writeI16LE(-20, into: &fullPage, at: 24)
+        F403PacketFixture.writeU16LE(1000, into: &fullPage, at: 48)
+        fullPage[6] = 0x10
+        let fullSnap = YadiCalibratedDecoder.decode(bytes: fullPage, deviceId: "REAL-BYD", deviceName: "小毛驴")
+        XCTAssertEqual(fullSnap?.rawFaultHex, "0000100000000000")
+        XCTAssertEqual(fullSnap?.hasHardwareFault, false)
+
+        // 3) 真实保护板故障位 byte[5]=0x04 -> 必须继续触发严重硬件告警
+        var realFaultPage = F403PacketFixture.makeStandard124Page(faultByte5: 0x04)
+        realFaultPage[10] = 0x01
+        let faultSnap = YadiCalibratedDecoder.decode(bytes: realFaultPage, deviceId: "REAL-BYD", deviceName: "小毛驴")
+        XCTAssertEqual(faultSnap?.hasHardwareFault, true)
+    }
 }

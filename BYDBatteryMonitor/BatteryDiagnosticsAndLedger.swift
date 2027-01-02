@@ -190,6 +190,29 @@ final class BatteryIntelligenceCenter: ObservableObject {
         return healthSamples.filter { $0.deviceId == id }
     }
 
+
+    static func isBenignOperationalStatusHex(_ hex: String?, snapshotSummary: String = "") -> Bool {
+        guard let h = hex?.uppercased() else { return false }
+        if h == "0000000000000100" { return true }
+        if h == "0000100000000000" && (snapshotSummary.contains("100.0%") || snapshotSummary.contains("99.")) {
+            return true
+        }
+        return false
+    }
+
+    private func purgeBenignStatusFalsePositivesIfNeeded() {
+        let before = anomalyHistory.count
+        anomalyHistory.removeAll { ev in
+            ev.category == .bmsHardwareFault && Self.isBenignOperationalStatusHex(ev.rawFaultHex, snapshotSummary: ev.snapshotSummary)
+        }
+        activeAnomalies.removeAll { ev in
+            ev.category == .bmsHardwareFault && Self.isBenignOperationalStatusHex(ev.rawFaultHex, snapshotSummary: ev.snapshotSummary)
+        }
+        if anomalyHistory.count != before {
+            saveAnomalyHistory()
+        }
+    }
+
     func refreshActiveAnomalies(for snapshot: BatterySnapshot?) {
         if let snap = snapshot {
             activeAnomalies = filterDismissedAlerts(Self.evaluateAnomalies(for: snap), for: snap.deviceId)
