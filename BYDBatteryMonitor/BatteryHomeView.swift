@@ -6,6 +6,7 @@ struct BatteryHomeView: View {
     var onOpenScanner: () -> Void
     var onJumpToChargingLedger: () -> Void
     var onSelectAnomaly: (AnomalyEvent) -> Void
+    @ObservedObject var pageSwipe: PageSwipeCoordinator = PageSwipeCoordinator()
 
     @ObservedObject private var ble = BYDBatteryBLEManager.shared
     @ObservedObject private var ride = RidingManager.shared
@@ -63,6 +64,12 @@ struct BatteryHomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 24)
+                .pageSwipeMotion(pageSwipe)
+            }
+            .refreshable {
+                ble.manualRefreshNow()
+                ride.requestLocationAndRefreshWeather()
+                try? await Task.sleep(nanoseconds: 450_000_000)
             }
             .background(Color(.systemGroupedBackground))
             .toolbar(.hidden, for: .navigationBar)

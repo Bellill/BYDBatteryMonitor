@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct StewardToolsView: View {
     @Binding var prefs: VehiclePreferences
     var onOpenScanner: () -> Void
+    @ObservedObject var pageSwipe: PageSwipeCoordinator = PageSwipeCoordinator()
 
     @ObservedObject private var ble = BYDBatteryBLEManager.shared
     @ObservedObject private var ride = RidingManager.shared
@@ -376,6 +377,8 @@ struct StewardToolsView: View {
                 }
                 #endif
             }
+            .pageSwipeMotion(pageSwipe)
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("管家工具与设置")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(item: $editingProfile) { profile in

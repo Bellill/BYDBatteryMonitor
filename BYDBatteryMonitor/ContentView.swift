@@ -78,6 +78,7 @@ struct ContentView: View {
     @ObservedObject private var ride = RidingManager.shared
     @ObservedObject private var intel = BatteryIntelligenceCenter.shared
 
+    @StateObject private var pageSwipe = PageSwipeCoordinator()
     @State private var selectedTab: Int = 0
     @State private var healthSubTab: Int = 0
     @State private var rideSubTab: Int = 0
@@ -97,7 +98,8 @@ struct ContentView: View {
                 },
                 onSelectAnomaly: { event in
                     selectedAnomalyDetail = event
-                }
+                },
+                pageSwipe: pageSwipe
             )
             .tabItem {
                 Label("电池总览", systemImage: "bolt.batteryblock.fill")
@@ -109,7 +111,8 @@ struct ContentView: View {
                 prefs: prefs,
                 onSelectAnomaly: { event in
                     selectedAnomalyDetail = event
-                }
+                },
+                pageSwipe: pageSwipe
             )
             .tabItem {
                 Label("健康与充电", systemImage: "heart.text.square.fill")
@@ -121,7 +124,8 @@ struct ContentView: View {
             RideAndStatsView(
                 subTab: $rideSubTab,
                 prefs: prefs,
-                onOpenScanner: { showScannerSheet = true }
+                onOpenScanner: { showScannerSheet = true },
+                pageSwipe: pageSwipe
             )
             .tabItem {
                 Label(ride.isRecording ? "骑行中" : "骑行统计", systemImage: "bicycle")
@@ -130,7 +134,8 @@ struct ContentView: View {
 
             StewardToolsView(
                 prefs: $prefs,
-                onOpenScanner: { showScannerSheet = true }
+                onOpenScanner: { showScannerSheet = true },
+                pageSwipe: pageSwipe
             )
             .tabItem {
                 Label("管家工具", systemImage: "slider.horizontal.3")
@@ -138,6 +143,17 @@ struct ContentView: View {
             .tag(3)
         }
         .tint(ConsumerTheme.emeraldStart)
+        .background(
+            GlobalPageSwipeInstaller(
+                selectedTab: $selectedTab,
+                healthSubTab: $healthSubTab,
+                rideSubTab: $rideSubTab,
+                coordinator: pageSwipe
+            )
+        )
+        .onChange(of: selectedTab) { _, _ in
+            pageSwipe.isListEditing = false
+        }
         .onAppear {
             prefs = VehiclePreferencesStore.load()
             ble.reloadProfiles()

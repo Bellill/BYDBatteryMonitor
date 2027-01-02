@@ -7,6 +7,8 @@ struct RideAndStatsView: View {
     @Binding var subTab: Int
     let prefs: VehiclePreferences
     var onOpenScanner: () -> Void
+    @ObservedObject var pageSwipe: PageSwipeCoordinator = PageSwipeCoordinator()
+    @State private var pendingDeleteRide: RideSummary? = nil
 
     @ObservedObject private var ble = BYDBatteryBLEManager.shared
     @ObservedObject private var ride = RidingManager.shared
@@ -37,19 +39,34 @@ struct RideAndStatsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("骑行视图", selection: $subTab) {
-                    Text(ride.isRecording ? "实时码表 (记录中)" : "实时骑行码表").tag(0)
-                    Text("行程足迹 (\(displayedRideSummaries.count))").tag(1)
-                }
-                .pickerStyle(.segmented)
+                AnimatedCapsuleSegmentBar(
+                    selection: $subTab,
+                    items: [
+                        CapsuleSegmentItem(
+                            id: 0,
+                            title: ride.isRecording ? "实时码表 · 记录中" : "实时骑行码表",
+                            statusDotColor: ride.isRecording ? .green : nil
+                        ),
+                        CapsuleSegmentItem(
+                            id: 1,
+                            title: "行程足迹",
+                            badgeCount: displayedRideSummaries.count
+                        )
+                    ]
+                )
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color(.systemGroupedBackground))
+                .padding(.vertical, 8)
 
-                if subTab == 0 {
-                    ridingCockpitScrollView
-                } else {
-                    footprintsListView
+                Group {
+                    if subTab == 0 {
+                        ridingCockpitScrollView
+                    } else {
+                        footprintsListView
+                    }
+                }
+                .pageSwipeMotion(pageSwipe)
+                .onChange(of: subTab) { _, _ in
+                    pageSwipe.isListEditing = false
                 }
             }
             .background(Color(.systemGroupedBackground))
@@ -549,6 +566,13 @@ struct RideAndStatsView: View {
 
                             rideHistoryCard(summary)
                         }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                pendingDeleteRide = summary
+                            } label: {
+                                Label("删除此条行程", systemImage: "trash")
+                            }
+                        }
                         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -573,17 +597,31 @@ struct RideAndStatsView: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(ConsumerTheme.emeraldStart)
                         }
-                    } else if !items.isEmpty {
-                        Text("左滑可删除")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    }
+                    if !items.isEmpty {
+                        Button(pageSwipe.isListEditing ? "完成" : "管理") {
+                            withAnimation(.snappy) { pageSwipe.isListEditing.toggle() }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(pageSwipe.isListEditing ? .red : ConsumerTheme.emeraldStart)
+                        .padding(.leading, 8)
                     }
                 }
                 .textCase(nil)
             }
         }
+        .environment(\.editMode, .constant(pageSwipe.isListEditing ? .active : .inactive))
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .confirmationDialog("删除这条骑行记录？", isPresented: Binding(get: { pendingDeleteRide != nil }, set: { if !$0 { pendingDeleteRide = nil } }), titleVisibility: .visible) {
+            Button("删除并重算总里程", role: .destructive) {
+                if let target = pendingDeleteRide { ride.deleteRideSummary(target) }
+                pendingDeleteRide = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteRide = nil }
+        } message: {
+            Text("删除后将同步回滚累计总里程并重新校准电池 EWMA 能耗模型。")
+        }
     }
 
     private func achievementPill(_ title: String, _ value: String) -> some View {
@@ -934,10 +972,25 @@ struct RideTrackDetailView: View {
             }
             .chartYScale(domain: .automatic(includesZero: selectedChartTab != 2))
             .frame(height: 165)
+            .animation(.easeInOut(duration: 0.2), value: selectedChartTab)
             .accessibilityLabel("行程动态曲线图")
         }
         .padding(16)
         .consumerCard()
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { val in
+                    guard hasBMSPowerCurve, abs(val.translation.width) > abs(val.translation.height) * 1.3 else { return }
+                    if val.translation.width < -36, selectedChartTab < 2 {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        withAnimation(.snappy) { selectedChartTab += 1 }
+                    } else if val.translation.width > 36, selectedChartTab > 0 {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        withAnimation(.snappy) { selectedChartTab -= 1 }
+                    }
+                }
+        )
     }
 
     private func detailTile(_ title: String, _ value: String) -> some View {

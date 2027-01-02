@@ -49,4 +49,17 @@ final class FinalReleaseAuditTests: XCTestCase {
         BYDBatteryBLEManager.shared.handleScenePhase(isActive: true, isRiding: false)
         XCTAssertTrue(BYDBatteryBLEManager.shared.isForegroundActive)
     }
+
+    func testPageSwipeChainCoversAllTabsAndBoundaries() {
+        XCTAssertNil(PageSwipeCoordinator.nextDestination(forward: false, tab: 0, healthSub: 0, rideSub: 0))
+        var cur = (tab: 0, healthSub: 0, rideSub: 0)
+        var visited: [String] = ["0-0-0"]
+        while let next = PageSwipeCoordinator.nextDestination(forward: true, tab: cur.tab, healthSub: cur.healthSub, rideSub: cur.rideSub) {
+            cur = next
+            visited.append("\(cur.tab)-\(cur.healthSub)-\(cur.rideSub)")
+        }
+        XCTAssertEqual(visited.count, 7)
+        XCTAssertEqual(cur.tab, 3)
+        XCTAssertNil(PageSwipeCoordinator.nextDestination(forward: true, tab: 3, healthSub: 2, rideSub: 1))
+    }
 }

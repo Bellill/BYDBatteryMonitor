@@ -6,6 +6,8 @@ struct HealthAndLedgerView: View {
     @Binding var subTab: Int
     let prefs: VehiclePreferences
     var onSelectAnomaly: (AnomalyEvent) -> Void
+    @ObservedObject var pageSwipe: PageSwipeCoordinator = PageSwipeCoordinator()
+    @State private var pendingDeleteRecord: ChargingRecord? = nil
 
     @ObservedObject private var ble = BYDBatteryBLEManager.shared
     @ObservedObject private var charging = ChargingAndCareManager.shared
@@ -47,28 +49,40 @@ struct HealthAndLedgerView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("模块切换", selection: $subTab) {
-                    Text("电池健康").tag(0)
-                    Text("充电账本 (\(scopedChargingRecords.count))").tag(1)
-                    Text("异常档案 (\(scopedAnomalyEvents.count))").tag(2)
-                }
-                .pickerStyle(.segmented)
+                AnimatedCapsuleSegmentBar(
+                    selection: $subTab,
+                    items: [
+                        CapsuleSegmentItem(id: 0, title: "电池健康"),
+                        CapsuleSegmentItem(id: 1, title: "充电账本", badgeCount: scopedChargingRecords.count),
+                        CapsuleSegmentItem(
+                            id: 2,
+                            title: "异常档案",
+                            badgeCount: scopedAnomalyEvents.count,
+                            statusDotColor: intel.activeAnomalies.isEmpty ? nil : .red
+                        )
+                    ]
+                )
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.top, 8)
                 .padding(.bottom, ble.savedProfiles.count > 1 ? 6 : 10)
-                .background(Color(.systemGroupedBackground))
 
                 if ble.savedProfiles.count > 1 {
                     multiBatteryScopeBar
                 }
 
-                switch subTab {
-                case 1:
-                    chargingLedgerListView
-                case 2:
-                    anomalyArchiveListView
-                default:
-                    batteryHealthScrollView
+                Group {
+                    switch subTab {
+                    case 1:
+                        chargingLedgerListView
+                    case 2:
+                        anomalyArchiveListView
+                    default:
+                        batteryHealthScrollView
+                    }
+                }
+                .pageSwipeMotion(pageSwipe)
+                .onChange(of: subTab) { _, _ in
+                    pageSwipe.isListEditing = false
                 }
             }
             .background(Color(.systemGroupedBackground))
@@ -470,6 +484,13 @@ struct HealthAndLedgerView: View {
                 } else {
                     ForEach(records) { rec in
                         chargingRecordRow(rec)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    pendingDeleteRecord = rec
+                                } label: {
+                                    Label("删除此条补能记录", systemImage: "trash")
+                                }
+                            }
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
@@ -487,16 +508,32 @@ struct HealthAndLedgerView: View {
                         .foregroundStyle(.primary)
                     Spacer()
                     if let amp = activeCareState.typicalChargerAmps {
-                        Text(String(format: "常用充电器约 %.1fA", amp))
+                        Text(String(format: "常用约 %.1fA", amp))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    }
+                    if !records.isEmpty {
+                        Button(pageSwipe.isListEditing ? "完成" : "管理") {
+                            withAnimation(.snappy) { pageSwipe.isListEditing.toggle() }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(pageSwipe.isListEditing ? .red : ConsumerTheme.chargeStart)
+                        .padding(.leading, 6)
                     }
                 }
                 .textCase(nil)
             }
         }
+        .environment(\.editMode, .constant(pageSwipe.isListEditing ? .active : .inactive))
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .confirmationDialog("删除这条充电记录？", isPresented: Binding(get: { pendingDeleteRecord != nil }, set: { if !$0 { pendingDeleteRecord = nil } }), titleVisibility: .visible) {
+            Button("确认删除", role: .destructive) {
+                if let target = pendingDeleteRecord { intel.deleteChargingRecord(target) }
+                pendingDeleteRecord = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteRecord = nil }
+        }
     }
 
     private func ledgerSummaryStat(title: String, value: String) -> some View {

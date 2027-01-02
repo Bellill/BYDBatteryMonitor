@@ -24,7 +24,6 @@
           "target": "BYDBatteryMonitor",
           "exclusions": [
             "Info.plist",
-            "BYDBatteryMonitor.entitlements",
           ],
         }, {
           "target": "BYDBatteryWidgetExtension",
