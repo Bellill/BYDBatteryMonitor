@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"\>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleLocalizations</key>
@@ -10,8 +12,6 @@
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>用于通过蓝牙只读监测比亚迪两轮车电池实时电量、电压、温度与电芯健康状态</string>
-	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>用于连接电动车电池保护板同步实时电学参数</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>用于记录骑行速度、路线里程以及获取当地室外温度以修正续航估算</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

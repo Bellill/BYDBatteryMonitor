@@ -11,7 +11,7 @@
     ],
   },
   "files": [
-    { "path": "README.md", "target-membership": [ "BYDBatteryMonitor/resources" ] },
+    { "path": "README.md" },
     { "path": "BYDBatteryWidgetExtension.entitlements" },
     {
       "kind": "folder",
@@ -24,6 +24,7 @@
           "target": "BYDBatteryMonitor",
           "exclusions": [
             "Info.plist",
+            "BYDBatteryMonitor.entitlements",
           ],
         }, {
           "target": "BYDBatteryWidgetExtension",
@@ -86,7 +87,7 @@
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "CODE_SIGN_ENTITLEMENTS": "BYDBatteryMonitor/BYDBatteryMonitor.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "1",
+        "CURRENT_PROJECT_VERSION": "7",
         "DEVELOPMENT_TEAM": "N44XQVZ2HM",
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
@@ -107,7 +108,7 @@
           "$(inherited)",
           "@executable_path/Frameworks",
         ],
-        "MARKETING_VERSION": "1.0",
+        "MARKETING_VERSION": "1.6.1",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.bydtool.BYDBatteryMonitor",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "REGISTER_APP_GROUPS": "YES",
@@ -134,7 +135,7 @@
         "ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME": "WidgetBackground",
         "CODE_SIGN_ENTITLEMENTS": "BYDBatteryWidgetExtension.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "1",
+        "CURRENT_PROJECT_VERSION": "7",
         "DEVELOPMENT_TEAM": "N44XQVZ2HM",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "BYDBatteryWidget/Info.plist",
@@ -146,7 +147,7 @@
           "@executable_path/Frameworks",
           "@executable_path/../../Frameworks",
         ],
-        "MARKETING_VERSION": "1.0",
+        "MARKETING_VERSION": "1.6.1",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.bydtool.BYDBatteryMonitor.BYDBatteryWidget",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "REGISTER_APP_GROUPS": "YES",

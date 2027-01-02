@@ -9,7 +9,9 @@ struct StewardToolsView: View {
     @ObservedObject private var ble = BYDBatteryBLEManager.shared
     @ObservedObject private var ride = RidingManager.shared
     @ObservedObject private var charging = ChargingAndCareManager.shared
+    #if DEBUG
     @ObservedObject private var intel = BatteryIntelligenceCenter.shared
+    #endif
 
     @State private var editingProfile: BatteryDeviceProfile? = nil
     @State private var qweatherHostInput: String = ""
@@ -18,7 +20,9 @@ struct StewardToolsView: View {
     @State private var backupExportURL: URL?
     @State private var showBackupImporter = false
     @State private var importFeedbackMessage: String?
+    #if DEBUG
     @State private var showSandboxExpanded = false
+    #endif
 
     private var activeNicknameBinding: Binding<String> {
         Binding(
@@ -302,6 +306,7 @@ struct StewardToolsView: View {
                     }
                 }
 
+                #if DEBUG
                 // --- 模块 7：多电池与红点消除自检模拟沙盒 ---
                 Section {
                     DisclosureGroup("功能验收模拟沙盒（含红点自动自检与一键清告警）", isExpanded: $showSandboxExpanded) {
@@ -369,6 +374,7 @@ struct StewardToolsView: View {
                     }
                     .font(.caption.bold())
                 }
+                #endif
             }
             .navigationTitle("管家工具与设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -400,9 +406,11 @@ struct StewardToolsView: View {
                 qweatherHostInput = QWeatherConfig.effectiveHost
                 qweatherKeyInput = QWeatherConfig.effectiveKey
                 // 若当前有未清除的测试红点，进入管家工具时自动展开沙盒方便一键清理
+                #if DEBUG
                 if !intel.activeAnomalies.isEmpty {
                     showSandboxExpanded = true
                 }
+                #endif
             }
         }
     }

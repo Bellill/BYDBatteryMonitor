@@ -32,7 +32,7 @@ struct BYDBatteryMonitorApp: App {
             guard !isRunningUnitTests else { return }
             switch newPhase {
             case .active:
-                if didEnterBackground {
+                if didEnterBackground || !BYDBatteryBLEManager.shared.isForegroundActive {
                     didEnterBackground = false
                     BYDBatteryBLEManager.shared.handleScenePhase(
                         isActive: true,
