@@ -660,11 +660,14 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         pageSession.onSnapshotDecoded = { [weak self] snapshot, isFullPage in
             guard let self = self else { return }
             self.rideReconnectAttemptCount = 0
+            let makeActive = !self.preserveActiveDeviceDuringSilentRefresh
             self.latestSnapshot = snapshot
-            self.activeProfileId = snapshot.deviceId
+            if makeActive {
+                self.activeProfileId = snapshot.deviceId
+            }
             self.lastCompatibilityError = nil
             self.lastLog = isFullPage ? "已同步 124B 完整电芯数据" : "已极速同步 60B 核心参数"
-            SharedSnapshotStore.save(snapshot, makeActive: true)
+            SharedSnapshotStore.save(snapshot, makeActive: makeActive)
             self.savedProfiles = BatteryProfileStore.loadAll()
             ChargingAndCareManager.shared.handleSnapshot(snapshot)
             BatteryIntelligenceCenter.shared.processIncomingSnapshot(snapshot, isFullPage: isFullPage)
@@ -701,6 +704,7 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
 
     // MARK: - 桌面小组件后台静默蓝牙抓帧（冷启动等待 + 4.2s 超时 + 后台即用即放）
     private var isSilentWidgetRefreshing: Bool = false
+    private var preserveActiveDeviceDuringSilentRefresh: Bool = false
 
     func performSilentWidgetRefresh(targetDeviceId: String?) async -> WidgetSilentRefreshOutcome {
         if isSilentWidgetRefreshing {
@@ -736,6 +740,12 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
             guard let raw = targetDeviceId, !raw.isEmpty, raw != "auto" else { return nil }
             return raw
         }()
+        let prevActiveId = SharedSnapshotStore.activeDeviceId ?? activeProfileId
+        let prevBoundUUID = boundDeviceUUIDString
+        let shouldPreserveActive = (explicitId != nil) && (prevActiveId != nil) && (explicitId != prevActiveId)
+        preserveActiveDeviceDuringSilentRefresh = shouldPreserveActive
+        defer { preserveActiveDeviceDuringSilentRefresh = false }
+
         let resolvedId = explicitId ?? boundDeviceUUIDString ?? activeProfileId ?? SharedSnapshotStore.activeDeviceId
 
         guard let targetId = resolvedId, !targetId.isEmpty else {
@@ -844,16 +854,33 @@ final class BYDBatteryBLEManager: NSObject, ObservableObject, @preconcurrency CB
         let didSync = (latestSnapshot?.deviceId == targetId)
             && ((latestSnapshot?.timestamp ?? .distantPast) >= requestStart)
 
-        // 4. 后台且非骑行状态下立即断开释放单路蓝牙，杜绝后台悬空耗电
+        // 4. 后台非骑行态立即释放单路蓝牙；若前台未连车刷新超时也及时停止临时扫描/挂起连接防泄漏
         if !isAppInForeground && !RidingManager.shared.isRecording {
             disconnect()
             lastLog = didSync
                 ? (gotFullPage ? "小组件后台已同步 124B 完整电芯数据并释放蓝牙" : "小组件后台已同步 60B 核心数据并释放蓝牙")
                 : "小组件后台刷新未搜到车辆，已释放蓝牙"
+        } else if !didSync && !alreadyConnectedToTarget {
+            if isTargetedReconnectScan {
+                centralManager.stopScan()
+                isTargetedReconnectScan = false
+            }
+            if let p = targetPeripheral, !isConnected {
+                centralManager.cancelPeripheralConnection(p)
+                hasPendingSystemReconnect = false
+            }
+        }
+
+        if shouldPreserveActive {
+            boundDeviceUUIDString = prevBoundUUID
         }
 
         if didSync, let snap = latestSnapshot {
-            SharedSnapshotStore.save(snap, makeActive: true, forceReloadWidget: true)
+            SharedSnapshotStore.save(snap, makeActive: !shouldPreserveActive, forceReloadWidget: true)
+            if shouldPreserveActive, let keepId = prevActiveId {
+                activeProfileId = keepId
+                latestSnapshot = SharedSnapshotStore.load(for: keepId)
+            }
             return WidgetSilentRefreshOutcome(
                 status: .synced,
                 message: "蓝牙刚同步",

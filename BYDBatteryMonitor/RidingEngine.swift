@@ -212,6 +212,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     private var consecutiveMovingFixes: Int = 0
     private var forgotStopNotifiedThisTrip = false
     private var timerTask: Task<Void, Never>?
+    private var standbyLocationTimeoutTask: Task<Void, Never>?
 
     private var rideStartDeviceId: String?
     private var rideStartSOC: Double?
@@ -230,8 +231,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     override init() {
         super.init()
         migrateLegacyDocumentsToUnifiedAppDataIfNeeded()
+        cleanupLegacyAndStaleTempFiles()
         ensureTracksDirectory()
         loadAndMigratePersistedData()
+        repairAnomalousRideSummariesIfNeeded()
         rebuildEWMAFromRideHistory()
         if let cachedSummary = SharedRideStore.load() {
             outdoorTempC = cachedSummary.outdoorTempC
@@ -292,6 +295,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             locationManager.requestWhenInUseAuthorization()
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
             locationManager.startUpdatingLocation()
+            scheduleStandbyLocationSleepIfIdle()
         }
     }
 
@@ -301,6 +305,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             locationManager.requestWhenInUseAuthorization()
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
             locationManager.startUpdatingLocation()
+            scheduleStandbyLocationSleepIfIdle()
             if let loc = currentLocation {
                 Task { await fetchOutdoorWeatherIfNeeded(for: loc.coordinate, force: true) }
             }
@@ -320,6 +325,8 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             locationManager.allowsBackgroundLocationUpdates = true
             locationManager.pausesLocationUpdatesAutomatically = false
         }
+        standbyLocationTimeoutTask?.cancel()
+        standbyLocationTimeoutTask = nil
         locationManager.startUpdatingLocation()
 
         isRecording = true
@@ -341,17 +348,20 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         movingSeconds = 0
         activeTrackPoints.removeAll()
         activePolylineCoordinates.removeAll()
-        lastValidLocation = currentLocation
+        lastValidLocation = nil
         lastTrackSavedLocation = nil
         gpsAltitudeAnchorMeters = nil
         barometerAnchorMeters = nil
         consecutiveMovingFixes = 0
 
-        let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
-        latestLiveBMSSnapshot = snap
-        rideStartDeviceId = snap?.deviceId
-        rideStartSOC = snap?.validSOCExact
-        rideStartRemainingAh = snap?.remainingAh
+        let candidateSnap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
+        let freshSnap: BatterySnapshot? = candidateSnap.flatMap { s in
+            (BYDBatteryBLEManager.shared.isConnected || abs(s.timestamp.timeIntervalSinceNow) <= 180) ? s : nil
+        }
+        latestLiveBMSSnapshot = freshSnap
+        rideStartDeviceId = freshSnap?.deviceId
+        rideStartSOC = freshSnap?.validSOCExact
+        rideStartRemainingAh = freshSnap?.remainingAh
 
         startBarometerIfAvailable()
         startRideTimer()
@@ -386,12 +396,17 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         let rawEndTime = Date()
 
         let prefs = VehiclePreferencesStore.load()
-        let trimSec = (prefs.forgotStopReminderEnabled && stationarySeconds > 120) ? (stationarySeconds - 15) : 0
+        let trimSec = (prefs.forgotStopReminderEnabled && stationarySeconds >= 600) ? (stationarySeconds - 15) : 0
         let effectiveEndTime = rawEndTime.addingTimeInterval(-Double(max(0, trimSec)))
-        let effectiveElapsed = max(movingSeconds, max(1, elapsedSeconds - max(0, trimSec)))
+        let wallElapsed = rideStartTime.map { Int(max(1, effectiveEndTime.timeIntervalSince($0).rounded())) } ?? elapsedSeconds
+        let baseElapsed = max(elapsedSeconds, wallElapsed)
+        let effectiveElapsed = max(movingSeconds, max(1, baseElapsed - max(0, trimSec)))
         let startTime = rideStartTime ?? effectiveEndTime.addingTimeInterval(-Double(effectiveElapsed))
 
-        let snap = BYDBatteryBLEManager.shared.latestSnapshot ?? SharedSnapshotStore.load()
+        let rawEndSnap = BYDBatteryBLEManager.shared.latestSnapshot ?? latestLiveBMSSnapshot ?? SharedSnapshotStore.load()
+        let snap: BatterySnapshot? = rawEndSnap.flatMap { s in
+            (BYDBatteryBLEManager.shared.isConnected || s.timestamp >= startTime.addingTimeInterval(-180)) ? s : nil
+        }
         let endDeviceId = snap?.deviceId
         let effectiveDeviceId = rideStartDeviceId ?? endDeviceId
 
@@ -418,20 +433,33 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         if currentTripKm >= 0.01 || effectiveElapsed >= 15 {
             let rideID = UUID()
-            let activeTime = movingSeconds >= 5 ? movingSeconds : effectiveElapsed
-            let finalAvg = (activeTime > 0 && currentTripKm > 0.005)
-                ? (currentTripKm / (Double(activeTime) / 3600.0))
+            let pointsToSave = trimSec > 0
+                ? activeTrackPoints.filter { $0.timestamp <= effectiveEndTime.addingTimeInterval(1.0) }
+                : activeTrackPoints
+            let activeTime = movingSeconds >= 5 ? min(movingSeconds, effectiveElapsed) : effectiveElapsed
+
+            var verifiedDistanceKm = currentTripKm
+            var rawAvg = (activeTime > 0 && verifiedDistanceKm > 0.005)
+                ? (verifiedDistanceKm / (Double(activeTime) / 3600.0))
                 : tripAvgSpeedKmh
+            if tripMaxSpeedKmh > 0.5 && rawAvg > tripMaxSpeedKmh + 0.2 {
+                let polyKm = Self.computeCleanPolylineDistanceKm(points: pointsToSave)
+                if polyKm >= 0.02 && polyKm < verifiedDistanceKm * 0.92 {
+                    verifiedDistanceKm = polyKm
+                    rawAvg = polyKm / (Double(activeTime) / 3600.0)
+                }
+            }
+            let finalAvg = tripMaxSpeedKmh > 0.5 ? min(rawAvg, tripMaxSpeedKmh) : rawAvg
 
             let summary = RideSummary(
                 id: rideID,
                 startTime: startTime,
                 endTime: effectiveEndTime,
-                distanceKm: currentTripKm,
+                distanceKm: verifiedDistanceKm,
                 elapsedSeconds: effectiveElapsed,
-                movingSeconds: movingSeconds,
-                maxSpeedKmh: tripMaxSpeedKmh,
-                avgSpeedKmh: finalAvg,
+                movingSeconds: min(movingSeconds, effectiveElapsed),
+                maxSpeedKmh: max(tripMaxSpeedKmh, finalAvg),
+                avgSpeedKmh: max(0.0, finalAvg),
                 climbMeters: tripClimbMeters,
                 outdoorTempC: outdoorTempC,
                 startSOC: rideStartSOC,
@@ -444,7 +472,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                 batteryDisplayName: displayBatteryName
             )
 
-            saveTrackPoints(activeTrackPoints, for: rideID)
+            saveTrackPoints(pointsToSave, for: rideID)
             rideSummaries.insert(summary, at: 0)
             saveRideIndex()
 
@@ -503,6 +531,119 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         saveLifetimeStats()
         rebuildEWMAFromRideHistory()
         syncWidgetSummary(forceReload: true)
+    }
+
+
+    private func scheduleStandbyLocationSleepIfIdle() {
+        guard !isRecording else { return }
+        standbyLocationTimeoutTask?.cancel()
+        standbyLocationTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self = self, !self.isRecording else { return }
+            self.locationManager.stopUpdatingLocation()
+            if self.currentLocation == nil {
+                self.gpsStatusText = "室内待机省电"
+            }
+        }
+    }
+
+    private func cleanupLegacyAndStaleTempFiles() {
+        if let legacyDir = legacyDocsDirectory(),
+           let activeRoot = storageRootDirectory(),
+           legacyDir.standardizedFileURL != activeRoot.standardizedFileURL {
+            for legacyName in [statsFileName, indexFileName, legacyRecordsFileName] {
+                let oldFile = legacyDir.appendingPathComponent(legacyName)
+                let newFile = activeRoot.appendingPathComponent(legacyName)
+                if FileManager.default.fileExists(atPath: newFile.path),
+                   FileManager.default.fileExists(atPath: oldFile.path) {
+                    try? FileManager.default.removeItem(at: oldFile)
+                }
+            }
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let items = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let cutoff = Date().addingTimeInterval(-24 * 3600)
+            for url in items where url.lastPathComponent.hasPrefix("BYDBatteryBackup_") || url.lastPathComponent.hasPrefix("Ride_") {
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture
+                if mtime < cutoff {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    static func computeCleanPolylineDistanceKm(points: [TrackPoint]) -> Double {
+        guard points.count >= 2 else { return 0.0 }
+        var polyMeters: Double = 0.0
+        for i in 1..<points.count {
+            let p0 = points[i - 1]
+            let p1 = points[i]
+            let segM = CLLocation(latitude: p1.lat, longitude: p1.lon)
+                .distance(from: CLLocation(latitude: p0.lat, longitude: p0.lon))
+            let dt = p1.timestamp.timeIntervalSince(p0.timestamp)
+            if dt > 0 && dt <= 45.0 && (segM / dt) <= 32.0 {
+                polyMeters += segM
+            } else if dt == 0 && segM <= 25.0 {
+                polyMeters += segM
+            }
+        }
+        return polyMeters / 1000.0
+    }
+
+    /// 自动修复旧版因开骑前缓存坐标导致的虚高里程与超物理上限均速（保留真实移动时长，按干净轨迹点还原 ~1km 距离与 ~24.5km/h 均速）
+    func repairAnomalousRideSummariesIfNeeded() {
+        var didRepair = false
+        for idx in rideSummaries.indices {
+            let s = rideSummaries[idx]
+            guard s.maxSpeedKmh > 0.5, s.avgSpeedKmh > s.maxSpeedKmh + 0.2 else { continue }
+
+            var pts = loadTrackPoints(for: s.id)
+            if pts.isEmpty, let url = trackFileURL(for: s.id), let data = try? Data(contentsOf: url) {
+                let iso = JSONDecoder()
+                iso.dateDecodingStrategy = .iso8601
+                pts = (try? iso.decode([TrackPoint].self, from: data)) ?? []
+            }
+
+            let polyKm = Self.computeCleanPolylineDistanceKm(points: pts)
+            let activeSec = s.movingSeconds >= 5 ? s.movingSeconds : max(1, s.elapsedSeconds)
+            var fixedDistanceKm = s.distanceKm
+            var fixedAvgKmh = min(s.avgSpeedKmh, s.maxSpeedKmh)
+
+            if polyKm >= 0.02 && polyKm < s.distanceKm * 0.92 {
+                fixedDistanceKm = polyKm
+                let recomputedAvg = polyKm / (Double(activeSec) / 3600.0)
+                fixedAvgKmh = min(recomputedAvg, s.maxSpeedKmh)
+            }
+
+            rideSummaries[idx] = RideSummary(
+                id: s.id,
+                startTime: s.startTime,
+                endTime: s.endTime,
+                distanceKm: fixedDistanceKm,
+                elapsedSeconds: s.elapsedSeconds,
+                movingSeconds: s.movingSeconds,
+                maxSpeedKmh: s.maxSpeedKmh,
+                avgSpeedKmh: fixedAvgKmh,
+                climbMeters: s.climbMeters,
+                outdoorTempC: s.outdoorTempC,
+                startSOC: s.startSOC,
+                endSOC: s.endSOC,
+                consumedAh: s.consumedAh,
+                peakPowerWatts: s.peakPowerWatts,
+                minLoadVoltage: s.minLoadVoltage,
+                maxLoadDeltaMV: s.maxLoadDeltaMV,
+                batteryDeviceId: s.batteryDeviceId,
+                batteryDisplayName: s.batteryDisplayName
+            )
+            didRepair = true
+        }
+
+        if didRepair {
+            saveRideIndex()
+            recalculateLifetimeStatsFromSummaries(preserveHistoricalPeak: false)
+            saveLifetimeStats()
+            syncWidgetSummary(forceReload: true)
+        }
     }
 
     func recalculateLifetimeStatsFromSummaries(preserveHistoricalPeak: Bool, importedPeakSpeed: Double = 0) {
@@ -652,6 +793,8 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     private func startRideTimer() {
         timerTask?.cancel()
         timerTask = Task { [weak self] in
+            var cachedPrefs = VehiclePreferencesStore.load()
+            var prefsTick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self = self else { break }
@@ -661,7 +804,12 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
                     self.currentSpeedKmh = 0.0
                 }
 
-                let prefs = VehiclePreferencesStore.load()
+                prefsTick += 1
+                if prefsTick >= 15 {
+                    cachedPrefs = VehiclePreferencesStore.load()
+                    prefsTick = 0
+                }
+                let prefs = cachedPrefs
 
                 if self.currentSpeedKmh < 1.5 {
                     self.stationarySeconds += 1
@@ -702,7 +850,8 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
                 let activeTime = self.movingSeconds >= 5 ? self.movingSeconds : self.elapsedSeconds
                 if activeTime > 0 && self.currentTripKm > 0.005 {
-                    self.tripAvgSpeedKmh = self.currentTripKm / (Double(activeTime) / 3600.0)
+                    let rawAvg = self.currentTripKm / (Double(activeTime) / 3600.0)
+                    self.tripAvgSpeedKmh = self.tripMaxSpeedKmh > 0.5 ? min(rawAvg, self.tripMaxSpeedKmh) : rawAvg
                 }
             }
         }
@@ -732,8 +881,16 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             if currentLocation == nil || !isRecording { currentLocation = loc }
             Task { await fetchOutdoorWeatherIfNeeded(for: loc.coordinate, force: false) }
             if !isRecording {
+                standbyLocationTimeoutTask?.cancel()
+                standbyLocationTimeoutTask = nil
                 gpsStatusText = "GPS 良好 (待机省电)"
                 manager.stopUpdatingLocation()
+                return
+            }
+        }
+
+        if isRecording, let start = rideStartTime {
+            if loc.timestamp < start.addingTimeInterval(-1.5) || abs(loc.timestamp.timeIntervalSinceNow) > 12.0 {
                 return
             }
         }
@@ -780,14 +937,23 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         if let prev = lastValidLocation {
             let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
             let distMeters = loc.distance(from: prev)
-            if dt > 0 && distMeters >= 1.8 && loc.horizontalAccuracy <= 25 {
+            if dt > 45.0 {
+                if loc.horizontalAccuracy <= 25 {
+                    lastValidLocation = loc
+                }
+            } else if dt > 0 && distMeters >= 1.8 && loc.horizontalAccuracy <= 25 {
                 let impliedSpeedMs = distMeters / dt
+                let shouldAccumulate = !isAutoPaused || speedKmh >= 1.8 || distMeters >= max(6.0, loc.horizontalAccuracy)
                 if impliedSpeedMs <= 32.0 {
-                    currentTripKm += distMeters / 1000.0
+                    if shouldAccumulate {
+                        currentTripKm += distMeters / 1000.0
+                    }
+                    lastValidLocation = loc
+                } else if dt >= 3.0 && loc.horizontalAccuracy <= prev.horizontalAccuracy {
                     lastValidLocation = loc
                 }
             }
-        } else {
+        } else if loc.horizontalAccuracy <= 25 {
             lastValidLocation = loc
         }
 
@@ -807,7 +973,10 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         // 安全解包替代原先的 lastTrackSavedLocation! 强制解包，并增量缓存单次纠偏后的 GCJ-02 坐标
         let shouldSaveTrackPoint: Bool = {
-            guard let lastSaved = lastTrackSavedLocation else { return true }
+            if isAutoPaused && speedKmh < 1.8 { return false }
+            guard let lastSaved = lastTrackSavedLocation else {
+                return loc.horizontalAccuracy <= 25
+            }
             return loc.distance(from: lastSaved) >= 4.0
         }()
 
@@ -1060,7 +1229,7 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
         ensureTracksDirectory()
         guard let url = trackFileURL(for: id),
               let data = try? JSONEncoder().encode(points) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     func loadTrackPoints(for id: UUID) -> [TrackPoint] {
@@ -1127,13 +1296,13 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
     private func saveLifetimeStats() {
         guard let url = storageURL(statsFileName),
               let data = try? JSONEncoder().encode(lifetimeStats) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func saveRideIndex() {
         guard let url = storageURL(indexFileName),
               let data = try? JSONEncoder().encode(rideSummaries) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func syncWidgetSummary(forceReload: Bool) {
@@ -1167,10 +1336,14 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
 
         """
         for p in pts {
+            var ext = String(format: "<speed>%.2f</speed>", locale: Locale(identifier: "en_US_POSIX"), p.speedKmh / 3.6)
+            if let pw = p.powerWatts { ext += String(format: "<power>%.1f</power>", locale: Locale(identifier: "en_US_POSIX"), pw) }
+            if let vv = p.voltageV { ext += String(format: "<voltage>%.2f</voltage>", locale: Locale(identifier: "en_US_POSIX"), vv) }
+            if let ct = p.cellTempC { ext += String(format: "<temp>%.1f</temp>", locale: Locale(identifier: "en_US_POSIX"), ct) }
             xml += String(
-                format: "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%@</time></trkpt>\n",
+                format: "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%@</time><extensions>%@</extensions></trkpt>\n",
                 locale: Locale(identifier: "en_US_POSIX"),
-                p.lat, p.lon, p.alt, iso.string(from: p.timestamp)
+                p.lat, p.lon, p.alt, iso.string(from: p.timestamp), ext
             )
         }
         xml += """
@@ -1275,7 +1448,13 @@ final class RidingManager: NSObject, ObservableObject, @preconcurrency CLLocatio
             importedPeakSpeed: archive.lifetimeStats.allTimeMaxSpeedKmh
         )
         saveLifetimeStats()
+        repairAnomalousRideSummariesIfNeeded()
+        let importedCare = archive.careState
         rebuildEWMAFromRideHistory()
+        if LiFePO4CareStore.load().ewmaAhPerKm == nil, importedCare.ewmaAhPerKm != nil {
+            LiFePO4CareStore.save(importedCare)
+            ChargingAndCareManager.shared.reloadCareState()
+        }
         BYDBatteryBLEManager.shared.reloadProfiles()
         syncWidgetSummary(forceReload: true)
         return addedCount

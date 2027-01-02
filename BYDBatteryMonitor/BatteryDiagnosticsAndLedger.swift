@@ -1013,19 +1013,19 @@ final class BatteryIntelligenceCenter: ObservableObject {
     private func saveAnomalyHistory() {
         guard let url = fileURL(anomaliesFileName),
               let data = try? JSONEncoder().encode(anomalyHistory) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func saveChargingLedger() {
         guard let url = fileURL(ledgerFileName),
               let data = try? JSONEncoder().encode(chargingLedger) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func saveHealthSamples() {
         guard let url = fileURL(healthFileName),
               let data = try? JSONEncoder().encode(healthSamples) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func saveAnchor(_ snap: BatterySnapshot) {
@@ -1036,7 +1036,7 @@ final class BatteryIntelligenceCenter: ObservableObject {
     private func saveAnchors() {
         guard let url = fileURL(anchorsMapFileName),
               let data = try? JSONEncoder().encode(anchorsByDevice) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     func removeAnchor(for deviceId: String) {
